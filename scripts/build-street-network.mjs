@@ -210,10 +210,17 @@ const norm = (n) =>
 let streets;
 if (REGION) {
   streets = [];
+  // TIGER repeats a road once per route name where routes run together
+  // (I-394 and US 12, Hwy 100 and the Beltline); keep one copy of each
+  const geomSeen = new Set();
   for (const c of ['27053', '27123', '27003', '27037'])
     for (const f of readShapefile(new URL(`../data/raw/tiger/tl_2024_${c}_roads`, import.meta.url).pathname)) {
       const m = f.props.MTFCC;
       if (!['S1100', 'S1200', 'S1400'].includes(m) || !f.props.FULLNAME) continue;
+      const gk = f.parts[0].map((q) => `${q[0].toFixed(5)},${q[1].toFixed(5)}`);
+      const gkey = [gk.join(';'), [...gk].reverse().join(';')].sort()[0];
+      if (geomSeen.has(gkey)) continue;
+      geomSeen.add(gkey);
       const pts = f.parts[0].map(project);
       if (!inArea(pts[Math.floor(pts.length / 2)]) && !inArea(pts[0]) && !inArea(pts[pts.length - 1])) continue;
       streets.push({ ST_CONCAT: f.props.FULLNAME, FUNCTIONAL: m === 'S1100' ? '1100' : m === 'S1200' ? '3100' : null, ROUTE_SYS: '', ONEWAY: 'B', paths: [f.parts[0]] });
