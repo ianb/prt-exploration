@@ -58,6 +58,7 @@ const P = {
   fillKm: 25, // budget for street pieces that reach people still far from any line
   fillMinGainAbs: 1150, // ...each must reach at least this many new people + jobs per km
   directShortcutKm: 0,
+  orientSweeps: 3, // passes of the direction-flip local search (each pass tries every run once)
   express: 0, // 1 = add express lines along freeways (no stations, connected to the lattice at interchanges)
   vExpress: 25, // m/s express design speed (56 mph)
   expressSpacingKm: 2.5, // at most one interchange per this distance along an express line
@@ -791,6 +792,7 @@ function addExpress() {
     const chosenNodes = new Set(chosen.filter((x) => x.node).map((x) => x.node));
     for (const e of chain) {
       e.express = true;
+      e.chainId = chains.indexOf(chain);
       select(e);
     }
     // shared nodes that aren't interchanges: the express line gets its own
@@ -839,7 +841,67 @@ function addExpress() {
     }
     km += chain.reduce((a, l) => a + l.len, 0) / 1000;
   }
-  console.log(`express lines: ${km.toFixed(1)} km of freeway carriageway, ${interchanges} interchanges`);
+  // Drive on the right: each carriageway runs so that its twin (the other
+  // carriageway of the same freeway) is on its left. Carriageways without a
+  // twin nearby stay free for the orientation step.
+  const ex = [...selected].filter((l) => l.express && !l.dead);
+  const C = 100;
+  const grid = new Map();
+  for (const l of ex) {
+    const cum = cumulative(l.pts);
+    for (let d = 0; d <= l.len; d += 40) {
+      const q = pointAlong(l.pts, cum, d);
+      const k = `${Math.floor(q[0] / C)},${Math.floor(q[1] / C)}`;
+      if (!grid.has(k)) grid.set(k, new Set());
+      grid.get(k).add(l);
+    }
+  }
+  let paired = 0;
+  for (const l of ex) {
+    const cum = cumulative(l.pts);
+    let vote = 0;
+    for (const f of [0.25, 0.5, 0.75]) {
+      const m = pointAlong(l.pts, cum, l.len * f);
+      const dv = dirAt(l.pts, cum, l.len * f);
+      const [cx, cy] = [Math.floor(m[0] / C), Math.floor(m[1] / C)];
+      let best = null;
+      let bd = 90;
+      for (let x = cx - 1; x <= cx + 1; x++)
+        for (let y = cy - 1; y <= cy + 1; y++)
+          for (const o of grid.get(`${x},${y}`) || []) {
+            if (o.chainId === l.chainId || o.name !== l.name) continue;
+            const d = polyDist(m, o.pts);
+            if (d < bd && d > 5) {
+              bd = d;
+              best = o;
+            }
+          }
+      if (!best) continue;
+      // nearest point on the twin, approximated by its nearest vertex/segment
+      let np = best.pts[0];
+      let nd = Infinity;
+      for (let i = 1; i < best.pts.length; i++) {
+        const A = best.pts[i - 1];
+        const B = best.pts[i];
+        const ab = sub(B, A);
+        const t = Math.max(0, Math.min(1, ((m[0] - A[0]) * ab[0] + (m[1] - A[1]) * ab[1]) / (ab[0] * ab[0] + ab[1] * ab[1] || 1)));
+        const q = add(A, mul(ab, t));
+        const dq = dist(m, q);
+        if (dq < nd) {
+          nd = dq;
+          np = q;
+        }
+      }
+      const to = sub(np, m);
+      vote += dv[0] * to[1] - dv[1] * to[0] > 0 ? 1 : -1; // twin on the left of a->b
+    }
+    if (vote) {
+      l.pref = vote > 0 ? 1 : -1;
+      l.fixedDir = true;
+      paired++;
+    }
+  }
+  console.log(`express lines: ${km.toFixed(1)} km of freeway carriageway, ${interchanges} interchanges; ${paired} of ${ex.length} pieces paired with a twin carriageway`);
 }
 if (P.express) addExpress();
 
@@ -1240,7 +1302,7 @@ function makeRuns() {
     const b = last[1] ? last[0].b : last[0].a;
     if (a === b) continue; // closed ring with no junction (rare): skip
     const names = [...new Set(chain.map(([l]) => l.name))];
-    runs.push({ id: runs.length, chain, name: names.join(' / '), pts, len: polylineLength(pts), a, b, bridge: chain.some(([l]) => l.bridge), freeway: chain.some(([l]) => l.freeway), express: chain.every(([l]) => l.express) });
+    runs.push({ id: runs.length, chain, name: names.join(' / '), pts, len: polylineLength(pts), a, b, bridge: chain.some(([l]) => l.bridge), freeway: chain.some(([l]) => l.freeway), express: chain.every(([l]) => l.express), fixedDir: chain.some(([l]) => l.fixedDir) });
   }
   return runs;
 }
@@ -1453,9 +1515,10 @@ function orient(runs, init) {
   let best = objective();
   const start = best;
   let flips = 0;
-  for (let sweep = 0; sweep < 3; sweep++) {
+  for (let sweep = 0; sweep < P.orientSweeps; sweep++) {
     let improved = false;
     for (let k = 0; k < runs.length; k++) {
+      if (init && runs[k].fixedDir && dir[k] === init[k]) continue; // drive-on-the-right carriageway
       dir[k] = -dir[k];
       const o = objective();
       if (o < best) {
