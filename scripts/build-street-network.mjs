@@ -719,12 +719,24 @@ function addExpress() {
   // nodes; others are plain geometric crossings.
   const local = [...selected].filter((l) => !l.freeway);
   const localSet = new Set(local);
-  const bbox = (pts) => {
-    const xs = pts.map((q) => q[0]);
-    const ys = pts.map((q) => q[1]);
-    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  const SEG = 200;
+  const cellsOf = (A, B) => {
+    const out = [];
+    const x0 = Math.floor(Math.min(A[0], B[0]) / SEG);
+    const x1 = Math.floor(Math.max(A[0], B[0]) / SEG);
+    const y0 = Math.floor(Math.min(A[1], B[1]) / SEG);
+    const y1 = Math.floor(Math.max(A[1], B[1]) / SEG);
+    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) out.push(`${x},${y}`);
+    return out;
   };
-  const lb = local.map((l) => bbox(l.pts));
+  const segIndex = new Map();
+  local.forEach((L, k) => {
+    for (let j = 1; j < L.pts.length; j++)
+      for (const key of cellsOf(L.pts[j - 1], L.pts[j])) {
+        if (!segIndex.has(key)) segIndex.set(key, []);
+        segIndex.get(key).push([k, j]);
+      }
+  });
   let km = 0;
   for (const chain of chains) {
     const xs = [];
@@ -735,16 +747,18 @@ function addExpress() {
       const n1 = e.a === node0 ? e.b : e.a;
       // shared-node crossing at the far end of this link
       if (n1.links.some((m) => localSet.has(m))) xs.push({ node: n1, along: along + e.len, act: blocksNear([n1.p], 800).reduce((a2, bi) => a2 + blocks[bi].w, 0) });
-      // geometric crossings inside this link
-      const eb = bbox(e.pts);
+      // geometric crossings inside this link (spatial index of local segments)
       const cum = cumulative(e.pts);
-      local.forEach((L, k) => {
-        const b = lb[k];
-        if (b[2] < eb[0] || eb[2] < b[0] || b[3] < eb[1] || eb[3] < b[1]) return;
-        for (let i = 1; i < e.pts.length; i++)
-          for (let j = 1; j < L.pts.length; j++) {
-            const A = e.pts[i - 1];
-            const B = e.pts[i];
+      const seenPair = new Set();
+      for (let i = 1; i < e.pts.length; i++) {
+        const A = e.pts[i - 1];
+        const B = e.pts[i];
+        for (const key of cellsOf(A, B))
+          for (const [k, j] of segIndex.get(key) || []) {
+            const pair = `${k}:${j}:${i}`;
+            if (seenPair.has(pair)) continue;
+            seenPair.add(pair);
+            const L = local[k];
             const C = L.pts[j - 1];
             const D = L.pts[j];
             if (!segmentsIntersect(A, B, C, D)) continue;
@@ -756,7 +770,7 @@ function addExpress() {
             const pos = e.a === node0 ? cum[i - 1] + dist(A, pt) : e.len - (cum[i - 1] + dist(A, pt));
             xs.push({ e, L, pt, along: along + pos, act: blocksNear([pt], 800).reduce((a2, bi) => a2 + blocks[bi].w, 0) });
           }
-      });
+      }
       along += e.len;
       node0 = n1;
     }

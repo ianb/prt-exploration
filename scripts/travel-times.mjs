@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import { Sim } from '../src/sim.js';
 import { csvRows } from './csv.mjs';
+import { tbiInRegion } from './region.mjs';
 
 const args = process.argv.slice(2);
 const minutes = Number(args.find((a) => !a.includes('=')) ?? 60);
@@ -17,6 +18,9 @@ if (opts.demand === 'tbi-model' || opts.demand === 'tbi') {
 delete opts.demand;
 const net = JSON.parse(fs.readFileSync(new URL(`../data/${netName}.json`, import.meta.url)));
 delete opts.net;
+// region=1: survey trips with both ends in the region instead of Minneapolis
+const REGION = Boolean(opts.region);
+delete opts.region;
 
 const WALK_SPEED = 1.3; // m/s
 // Getting to and from stations (each end), from the network's people+jobs-weighted
@@ -34,6 +38,7 @@ const bands = [
   [3, 5],
   [5, 8],
   [8, 15],
+  ...(REGION ? [[15, 25]] : []),
 ]; // km, straight line
 const bandOf = (km) => bands.findIndex(([a, b]) => km >= a && km < b);
 const median = (xs) => {
@@ -63,7 +68,7 @@ const tbiPath = new URL('../data/raw/tbi2023/data/linked_trip.csv', import.meta.
 if (fs.existsSync(tbiPath)) {
   for await (const r of csvRows(tbiPath)) {
     const w = Number(r.linked_trip_weight || 0);
-    if (!(w > 0) || r.trip_o_city !== 'Minneapolis' || r.trip_d_city !== 'Minneapolis') continue;
+    if (!(w > 0) || (REGION ? !tbiInRegion(r.trip_o_city) || !tbiInRegion(r.trip_d_city) : r.trip_o_city !== 'Minneapolis' || r.trip_d_city !== 'Minneapolis')) continue;
     const km = Number(r.distance_miles) * 1.609 / 1.3;
     const b = bandOf(km);
     const mins = Number(r.duration_minutes);
