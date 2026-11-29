@@ -690,18 +690,19 @@ function segIndexAt(l, pt) {
 }
 let interchanges = 0;
 function addExpress() {
-  // freeway carriageways, chained by name
+  // freeway carriageways inside the study area, chained by name
+  const inStudy = (l) => !REGION || inArea(pointAlong(l.pts, cumulative(l.pts), l.len / 2));
   const seen = new Set();
   const chains = [];
   for (const l0 of links) {
-    if (!l0.freeway || seen.has(l0)) continue;
+    if (!l0.freeway || seen.has(l0) || !inStudy(l0)) continue;
     seen.add(l0);
     const chain = [l0];
     for (const d of [1, -1]) {
       let cur = l0;
       let end = d === 1 ? l0.b : l0.a;
       for (;;) {
-        const nx = end.links.filter((m) => m !== cur && m.freeway && m.name === cur.name && !seen.has(m));
+        const nx = end.links.filter((m) => m !== cur && m.freeway && m.name === cur.name && !seen.has(m) && inStudy(m));
         if (nx.length !== 1) break;
         seen.add(nx[0]);
         if (d === 1) chain.push(nx[0]);
