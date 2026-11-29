@@ -17,6 +17,9 @@ travel-survey demand.
 - [docs/mode-comparison.md](docs/mode-comparison.md): PRT vs transit (on the
   real schedule), car and bike, timed on the same trips
 - [docs/stadium.md](docs/stadium.md): a stadium crowd leaving at once
+- [docs/region.md](docs/region.md): St Paul, the first ring, Bloomington
+  and the airport; suburban line and station spacing; express lines along
+  freeways
 - [docs/speed-and-comfort.md](docs/speed-and-comfort.md): research on PRT
   speeds and ride comfort, faster lines, and route directness
 - [docs/data-sources.md](docs/data-sources.md): trip data, what the census
@@ -35,6 +38,11 @@ npm run build:network
 
 # Door-to-door times vs car / transit / bike from the travel survey
 node scripts/travel-times.mjs 60 demand=tbi-model hourFrom=16 hourTo=17 tripsPerHour=7500 headway=0.5 fleetPerStation=5 berths=14
+
+# The region (TIGER streets and water, census population): build the six
+# variants and simulate them (see docs/region.md)
+./scripts/fetch-region.sh && node scripts/build-region-geo.mjs
+./scripts/build-region-variants.sh && ./scripts/run-region-sims.sh
 
 # Census commute data (LODES): download, then build the station-to-station table
 ./scripts/fetch-lodes.sh && node scripts/build-demand.mjs
