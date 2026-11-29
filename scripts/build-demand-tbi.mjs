@@ -21,10 +21,13 @@
 import fs from 'node:fs';
 import { project } from '../src/geo.js';
 import { csvRows } from './csv.mjs';
+import { blockInRegion, tbiInRegion } from './region.mjs';
 
 const raw = (p) => new URL(`../data/raw/${p}`, import.meta.url);
 // optional: --net=<name> builds for data/<name>.json -> data/demand-tbi-<name>.json
 const NET = (process.argv.find((a) => a.startsWith('--net=')) || '--net=network').slice(6);
+// --region: Minneapolis, St Paul, first-ring suburbs, Bloomington and the airport
+const REGION = process.argv.includes('--region');
 const net = JSON.parse(fs.readFileSync(new URL(`../data/${NET}.json`, import.meta.url)));
 const MIN_TRIP = 700; // metres between stations; anything shorter is a walk
 
@@ -32,7 +35,7 @@ const MIN_TRIP = 700; // metres between stations; anything shorter is a walk
 const blocks = new Map(); // block -> {bg, station, pop, jobs...}
 const stations = net.stations.map((s) => [s.x, s.y]);
 for await (const r of csvRows(raw('lodes/mn_xwalk.csv.gz'))) {
-  if (!r.stplcname.startsWith('Minneapolis city')) continue;
+  if (REGION ? !blockInRegion(r) : !r.stplcname.startsWith('Minneapolis city')) continue;
   const [x, y] = project([Number(r.blklondd), Number(r.blklatdd)]);
   let best = -1;
   let bd = Infinity;
@@ -45,7 +48,7 @@ for await (const r of csvRows(raw('lodes/mn_xwalk.csv.gz'))) {
   }
   blocks.set(r.tabblk2020, { bg: r.bgrp, station: best, pop: 0, C000: 0, CNS07: 0, CNS15: 0, CNS16: 0, CNS17: 0, CNS18: 0, CNS19: 0 });
 }
-for await (const r of csvRows(raw('pl2020/hennepin_block_pop.csv'))) {
+for await (const r of csvRows(raw(REGION ? 'pl2020/region_block_pop.csv' : 'pl2020/hennepin_block_pop.csv'))) {
   const b = blocks.get(r.block);
   if (b) b.pop = Number(r.pop);
 }
@@ -119,7 +122,7 @@ const add = (o, k, w) => (o[k] = (o[k] || 0) + w);
 for await (const r of csvRows(raw('tbi2023/data/linked_trip.csv'))) {
   const w = Number(r.linked_trip_weight || 0);
   if (!(w > 0)) continue;
-  if (r.trip_o_city !== 'Minneapolis' || r.trip_d_city !== 'Minneapolis') continue;
+  if (REGION ? !tbiInRegion(r.trip_o_city) || !tbiInRegion(r.trip_d_city) : r.trip_o_city !== 'Minneapolis' || r.trip_d_city !== 'Minneapolis') continue;
   const h = hourOf(r.depart_hour);
   tot.records++;
   tot.weighted += w;
@@ -211,7 +214,7 @@ const round = (x) => Math.round(x);
 const out = {
   stations: net.stations.length, // the network this table was built for
   source: 'Met Council 2023 Travel Behavior Inventory (cleansed), via the Transportation Secure Data Center, National Laboratory of the Rockies (formerly NREL), for DOE; 2020 Census block population; LEHD LODES 2022 jobs by sector.',
-  note: 'Average weekday (Tue-Thu) trips with both ends in Minneapolis. Trips between stations under 700 m apart are left out as walks.',
+  note: `Average weekday (Tue-Thu) trips with both ends in ${REGION ? 'the region (Minneapolis, St Paul, first-ring suburbs, Bloomington, the airport)' : 'Minneapolis'}. Trips between stations under 700 m apart are left out as walks.`,
   totals: {
     surveyRecords: tot.records,
     weekdayTrips: round(tot.weighted),

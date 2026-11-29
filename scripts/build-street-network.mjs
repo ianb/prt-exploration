@@ -26,6 +26,8 @@
 import fs from 'node:fs';
 import { project, pointInRing, segmentsIntersect, polylineLength, cumulative, pointAlong } from '../src/geo.js';
 import { csvRows } from './csv.mjs';
+import { readShapefile } from './shp.mjs';
+import { blockInRegion } from './region.mjs';
 
 const P = {
   coverLink: 300, // m, blocks this close to a corridor count as served when choosing corridors
@@ -48,11 +50,18 @@ const P = {
   latticeMinLineKm: 2.5, // a street must run this far to be a lattice line (long lines keep routes direct)
   latticeSpacing: 600, // m between parallel lines (600 beat 800 and 400 on door-to-door time)
   latticeSpacingDense: 300, // m between parallel lines where activity is dense
-  latticeDenseFactor: 3, // "dense" = this many times the city's average people+jobs per km2
-  latticeMinGainPerKm: 0.002, // stop adding lines to a family below this share of its activity per km
+  denseAbs: 16500, // people+jobs per km2 above which lines are latticeSpacingDense apart (~3x Minneapolis average)
+  sparseAbs: 0, // below this, lines are latticeSpacingSparse apart
+  latticeSpacingSparse: 1000,
+  gridAngles: '60', // rotated street grids besides north-south (degrees, comma-separated)
+  latticeMinGainAbs: 1500, // stop adding lines that reach fewer new people + jobs than this per km
   fillKm: 25, // budget for street pieces that reach people still far from any line
-  fillMinGainPerKm: 0.0015, // ...each must reach at least this share of all people+jobs per km
-  directShortcutKm: 0, // extra one-way street length added where one-way routes are much longer than street routes
+  fillMinGainAbs: 1150, // ...each must reach at least this many new people + jobs per km
+  directShortcutKm: 0,
+  express: 0, // 1 = add express lines along freeways (no stations, connected to the lattice at interchanges)
+  vExpress: 25, // m/s express design speed (56 mph)
+  expressSpacingKm: 2.5, // at most one interchange per this distance along an express line
+  expressMinKm: 3, // freeway stretches shorter than this aren't used // extra one-way street length added where one-way routes are much longer than street routes
   turnPenalty: 250, // m added per change of street when closing loops, so lines run straight on
   rampX: 70, // m from junction centre to diverge / merge points
   rampRadius: 30,
@@ -61,6 +70,7 @@ const P = {
   berthHalfLength: 25,
   stationOffset: 9,
   stationMinSep: 200,
+  stationMinSepSparse: 0, // if set, minimum station spacing (m) where people + jobs are sparse
   stationMinGain: 0.0001,
   stationTargetCoverage: 0.995,
   berths: 10,
@@ -82,12 +92,38 @@ for (const a of process.argv.slice(2)) {
   const v = P.vMain;
   P.rampX = Math.round(P.rampRadius + Math.max(0, (v * v - vt * vt) / (2 * a)) + 10);
   P.stationHalfSpan = Math.round(P.berthHalfLength + (v * v) / (2 * a) + 10);
+  P.rampXExpress = Math.round(P.rampRadius + Math.max(0, (P.vExpress * P.vExpress - vt * vt) / (2 * a)) + 10);
 }
 const raw = (p) => new URL(`../data/raw/${p}`, import.meta.url);
-const geo = JSON.parse(fs.readFileSync(new URL('../data/geo.json', import.meta.url)));
-const city = geo.city.map(project);
-const lakes = Object.values(geo.lakes).map((r) => r.map(project));
-const river = geo.river.map((l) => l.map(project));
+// Area and water. --region=1: Minneapolis, St Paul, first-ring suburbs,
+// Bloomington and the airport (TIGER); otherwise Minneapolis alone.
+const REGION = !!P.region;
+let city = null;
+let lakes = [];
+let river = [];
+let areaRings;
+let waterPolys;
+let geo;
+if (REGION) {
+  const g = JSON.parse(fs.readFileSync(new URL('../data/geo-region.json', import.meta.url)));
+  areaRings = g.region.map((r) => r.map(project));
+  waterPolys = g.water.map((w) => w.rings.map((r) => r.map(project)));
+} else {
+  geo = JSON.parse(fs.readFileSync(new URL('../data/geo.json', import.meta.url)));
+  city = geo.city.map(project);
+  lakes = Object.values(geo.lakes).map((r) => r.map(project));
+  river = geo.river.map((l) => l.map(project));
+  areaRings = [city];
+  waterPolys = lakes.map((r) => [r]);
+}
+const parity = (p, rings) => rings.reduce((a, r) => a !== pointInRing(p, r), false);
+const waterBox = waterPolys.map((poly) => {
+  const xs = poly.flat().map((q) => q[0]);
+  const ys = poly.flat().map((q) => q[1]);
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+});
+const inArea = (p) => parity(p, areaRings);
+const inWater = (p) => waterPolys.some((poly, i) => p[0] >= waterBox[i][0] && p[0] <= waterBox[i][2] && p[1] >= waterBox[i][1] && p[1] <= waterBox[i][3] && parity(p, poly));
 const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 const sub = (a, b) => [a[0] - b[0], a[1] - b[1]];
 const add = (a, b) => [a[0] + b[0], a[1] + b[1]];
@@ -131,11 +167,11 @@ const dirAt = (pts, cum, s) => unit(sub(pointAlong(pts, cum, Math.min(cum[cum.le
 const blocks = [];
 const blockIndex = new Map();
 for await (const r of csvRows(raw('lodes/mn_xwalk.csv.gz'))) {
-  if (!r.stplcname.startsWith('Minneapolis city')) continue;
+  if (REGION ? !blockInRegion(r) : !r.stplcname.startsWith('Minneapolis city')) continue;
   blockIndex.set(r.tabblk2020, blocks.length);
   blocks.push({ p: project([Number(r.blklondd), Number(r.blklatdd)]), w: 0 });
 }
-for await (const r of csvRows(raw('pl2020/hennepin_block_pop.csv'))) {
+for await (const r of csvRows(raw(REGION ? 'pl2020/region_block_pop.csv' : 'pl2020/hennepin_block_pop.csv'))) {
   const i = blockIndex.get(r.block);
   if (i !== undefined) blocks[i].w += Number(r.pop);
 }
@@ -167,7 +203,50 @@ const norm = (n) =>
     .replace(/^(North|South|East|West)\s+(?!Street|Avenue|Road|Drive|Lane$)/, '')
     .replace(/\s+(North|South|East|West|Northeast|Northwest|Southeast|Southwest)$/, '')
     .trim();
-const streets = JSON.parse(fs.readFileSync(raw('streets.json')));
+// Streets. Region: Census TIGER roads for Hennepin, Ramsey, Anoka and Dakota
+// counties (S1100 freeways, S1200 highways, S1400 local/county streets; TIGER
+// doesn't separate arterials from residential streets, so the long-street rule
+// and the lattice do that work). Minneapolis alone: Hennepin County centerlines.
+let streets;
+if (REGION) {
+  streets = [];
+  for (const c of ['27053', '27123', '27003', '27037'])
+    for (const f of readShapefile(new URL(`../data/raw/tiger/tl_2024_${c}_roads`, import.meta.url).pathname)) {
+      const m = f.props.MTFCC;
+      if (!['S1100', 'S1200', 'S1400'].includes(m) || !f.props.FULLNAME) continue;
+      const pts = f.parts[0].map(project);
+      if (!inArea(pts[Math.floor(pts.length / 2)]) && !inArea(pts[0]) && !inArea(pts[pts.length - 1])) continue;
+      streets.push({ ST_CONCAT: f.props.FULLNAME, FUNCTIONAL: m === 'S1100' ? '1100' : m === 'S1200' ? '3100' : null, ROUTE_SYS: '', ONEWAY: 'B', paths: [f.parts[0]] });
+    }
+  // TIGER features run through intersections; split them wherever another
+  // feature shares a point, so cross streets meet at nodes.
+  const vk = (q) => `${Math.round(q[0] * 1e5)},${Math.round(q[1] * 1e5)}`;
+  const count = new Map();
+  for (const st of streets) {
+    const seenHere = new Set();
+    for (const q of st.paths[0]) {
+      const k = vk(q);
+      if (seenHere.has(k)) continue;
+      seenHere.add(k);
+      count.set(k, (count.get(k) || 0) + 1);
+    }
+  }
+  const split = [];
+  for (const st of streets) {
+    const path = st.paths[0];
+    let cur = [path[0]];
+    for (let i = 1; i < path.length; i++) {
+      cur.push(path[i]);
+      if (i < path.length - 1 && count.get(vk(path[i])) > 1) {
+        split.push({ ...st, paths: [cur] });
+        cur = [path[i]];
+      }
+    }
+    if (cur.length > 1) split.push({ ...st, paths: [cur] });
+  }
+  streets = split;
+  console.log(`TIGER street segments in the region: ${streets.length} after splitting at intersections`);
+} else streets = JSON.parse(fs.readFileSync(raw('streets.json')));
 const segs = [];
 const nodeKey = (p) => `${Math.round(p[0] / 3)},${Math.round(p[1] / 3)}`;
 const gnodes = new Map(); // key -> {p, segs:[]}
@@ -186,7 +265,8 @@ for (const s of streets) {
 for (const s of streets) {
   if (/Parkway|Pkwy|Victory Memorial/i.test(s.ST_CONCAT || '')) continue;
   const freeway = ['1100', '2100'].includes(s.FUNCTIONAL) || s.ROUTE_SYS === '01';
-  const local = !s.FUNCTIONAL && !freeway;
+  const local = !s.FUNCTIONAL && !freeway && !REGION; // TIGER can't tell arterials from local streets
+  if (REGION && !s.FUNCTIONAL && (nameLen.get(norm(s.ST_CONCAT)) || 0) < P.localMinKm * 1000) continue;
   if (local && (nameLen.get(norm(s.ST_CONCAT)) || 0) < P.localMinKm * 1000) continue;
   for (const path of s.paths) {
     const pts = path.map(project);
@@ -246,7 +326,13 @@ for (const n of gnodes.values()) n.links = [];
 for (const l of links) {
   l.a.links.push(l);
   l.b.links.push(l);
-  l.bridge = river.some((rl) => rl.some((q, k) => k > 0 && l.pts.some((p, i) => i > 0 && segmentsIntersect(l.pts[i - 1], p, rl[k - 1], q))));
+  l.bridge = REGION
+    ? (() => {
+        const cum = cumulative(l.pts);
+        for (let s0 = 10; s0 < l.len; s0 += 25) if (inWater(pointAlong(l.pts, cum, s0))) return true;
+        return false;
+      })()
+    : river.some((rl) => rl.some((q, k) => k > 0 && l.pts.some((p, i) => i > 0 && segmentsIntersect(l.pts[i - 1], p, rl[k - 1], q))));
   l.cover = blocksNear(l.pts, P.coverLink);
 }
 console.log(`candidate links: ${links.length}, ${Math.round(links.reduce((a, l) => a + l.len, 0) / 1000)} km, bridges ${links.filter((l) => l.bridge).length}`);
@@ -402,11 +488,13 @@ function latticeSelect() {
     if (len < P.latticeMinLineKm * 1000) continue;
     lines.push({ links: chain, pts, len, name: l0.name });
   }
-  // family of each line by its overall bearing
-  // Downtown, the University and the neighbourhoods by the river follow a
-  // street grid rotated to about 60 degrees; the rest of the city is aligned
-  // north-south / east-west. Each place is served by the families of its own grid.
-  const DT = { angle: 60 };
+  // Street grids: most of the area is aligned north-south / east-west, but
+  // some districts follow rotated grids (Minneapolis downtown, the University
+  // and the riverfront at about 60 degrees; downtown St Paul at about 34).
+  // Each grid has two families of lines (along it and across it), and each
+  // place is served by the families of the grid its own streets follow.
+  const GRIDS = [0, ...String(P.gridAngles).split(',').filter(Boolean).map(Number)];
+  const near = (x, y, tol) => Math.min(Math.abs(x - y), 90 - Math.abs(x - y)) < tol;
   const famOf = (ln) => {
     // length-weighted mean direction, mod 90
     let sx = 0;
@@ -419,32 +507,30 @@ function latticeSelect() {
       sy += Math.sin(ang) * l.len;
     }
     const a90 = (((Math.atan2(sy, sx) / 4) * 180) / Math.PI + 90) % 90;
-    const mid = ln.pts[Math.floor(ln.pts.length / 2)];
     const straight = dist(ln.pts[0], ln.pts[ln.pts.length - 1]) / ln.len;
     if (straight < 0.8) return null;
-    const near = (x, y) => Math.min(Math.abs(x - y), 90 - Math.abs(x - y)) < 15;
+    const g = GRIDS.find((A) => near(a90, A, 15));
+    if (g === undefined) return null;
     const end0 = ln.pts[0];
     const end1 = ln.pts[ln.pts.length - 1];
-    const along = Math.abs(end1[0] - end0[0]) > Math.abs(end1[1] - end0[1]) ? 'EW' : 'NS';
-    if (near(a90, DT.angle)) {
-      const ang = Math.atan2(end1[1] - end0[1], end1[0] - end0[0]) * (180 / Math.PI);
-      const rel = (((ang - DT.angle) % 180) + 180) % 180;
-      return rel < 45 || rel > 135 ? 'dtA' : 'dtB';
-    }
-    void mid;
-    if (near(a90, 0)) return along;
-    return null;
+    const ang = Math.atan2(end1[1] - end0[1], end1[0] - end0[0]) * (180 / Math.PI);
+    const rel = (((ang - g) % 180) + 180) % 180;
+    return `${g}${rel < 45 || rel > 135 ? 'a' : 'b'}`;
   };
   for (const ln of lines) ln.fam = famOf(ln);
-  const fams = ['NS', 'EW', 'dtA', 'dtB'];
-  // local spacing target from activity density
-  const densAt = (p) => blocksNear([p], 500).reduce((a, i) => a + blocks[i].w, 0) / (Math.PI * 0.25); // per km^2
-  const cityDens = W / 140; // ~140 km^2 of land
-  const spacingAt = (p) => (densAt(p) > P.latticeDenseFactor * cityDens ? P.latticeSpacingDense : P.latticeSpacing);
+  const fams = GRIDS.flatMap((g) => [`${g}a`, `${g}b`]);
+  // local spacing target from activity density (people + jobs per km2)
+  const densAt = (p) => blocksNear([p], 500).reduce((a, i) => a + blocks[i].w, 0) / (Math.PI * 0.25);
+  const spacingAt = (p) => {
+    const d = densAt(p);
+    if (d > P.denseAbs) return P.latticeSpacingDense;
+    if (d < P.sparseAbs) return P.latticeSpacingSparse;
+    return P.latticeSpacing;
+  };
   const blockSpacing = blocks.map((b) => (b.w > 0 ? spacingAt(b.p) : P.latticeSpacing));
-  // which grid each block sits in, from the bearings of streets within 500 m
-  const rotLen = new Map();
-  const regLen = new Map();
+  const maxSpacing = Math.max(P.latticeSpacing, P.latticeSpacingSparse, P.latticeSpacingDense);
+  // which grid each block sits in, from the bearings of streets within ~500 m
+  const gridLen = GRIDS.map(() => new Map());
   const cellK = (p) => `${Math.floor(p[0] / 250)},${Math.floor(p[1] / 250)}`;
   for (const l of links)
     for (let i = 1; i < l.pts.length; i++) {
@@ -452,54 +538,56 @@ function latticeSelect() {
       const b = l.pts[i];
       const L = dist(a, b);
       const a90 = (((Math.atan2(b[1] - a[1], b[0] - a[0]) * 180) / Math.PI) % 90 + 90) % 90;
-      const k = cellK(a);
-      const nearA = (x, y) => Math.min(Math.abs(x - y), 90 - Math.abs(x - y)) < 12;
-      if (nearA(a90, DT.angle)) rotLen.set(k, (rotLen.get(k) || 0) + L);
-      else if (nearA(a90, 0)) regLen.set(k, (regLen.get(k) || 0) + L);
+      const gi = GRIDS.findIndex((A) => near(a90, A, 12));
+      if (gi >= 0) gridLen[gi].set(cellK(a), (gridLen[gi].get(cellK(a)) || 0) + L);
     }
-  const inDT = blocks.map((b) => {
-    let r = 0;
-    let g = 0;
+  const regime = blocks.map((b) => {
     const cx = Math.floor(b.p[0] / 250);
     const cy = Math.floor(b.p[1] / 250);
-    for (let dx = -2; dx <= 2; dx++)
-      for (let dy = -2; dy <= 2; dy++) {
-        r += rotLen.get(`${cx + dx},${cy + dy}`) || 0;
-        g += regLen.get(`${cx + dx},${cy + dy}`) || 0;
+    let best = 0;
+    let bl = -1;
+    GRIDS.forEach((g, gi) => {
+      let L = 0;
+      for (let dx = -2; dx <= 2; dx++) for (let dy = -2; dy <= 2; dy++) L += gridLen[gi].get(`${cx + dx},${cy + dy}`) || 0;
+      if (L > bl) {
+        bl = L;
+        best = g;
       }
-    return r > g;
+    });
+    return best;
   });
-  console.log(`blocks on the rotated grid: ${inDT.filter(Boolean).length} of ${blocks.length}`);
+  console.log(`blocks by street grid: ${GRIDS.map((g) => `${g} deg: ${regime.filter((x) => x === g).length}`).join(', ')}`);
   let chosen = 0;
   for (const fam of fams) {
     const famLines = lines.filter((l) => l.fam === fam);
+    const g = parseInt(fam, 10);
     const cov = new Uint8Array(blocks.length);
-    // which blocks this family serves: downtown families only downtown, others elsewhere
-    const serves = (i) => (fam.startsWith('dt') ? inDT[i] : !inDT[i]);
-    for (const ln of famLines) ln.cover = blocksNear(ln.pts, P.latticeSpacing / 2 + 50).filter((i) => serves(i) && polyDist(blocks[i].p, ln.pts) <= blockSpacing[i] / 2 + 50);
-    const famW = blocks.reduce((a, b, i) => a + (serves(i) ? b.w : 0), 0);
+    const serves = (i) => regime[i] === g;
+    for (const ln of famLines) ln.cover = blocksNear(ln.pts, maxSpacing / 2 + 50).filter((i) => serves(i) && polyDist(blocks[i].p, ln.pts) <= blockSpacing[i] / 2 + 50);
+    const famW = blocks.reduce((a, b, i) => a + (serves(i) ? b.w : 0), 0) || 1;
     for (;;) {
       let best = null;
       let bs = 0;
       let bg = 0;
       for (const ln of famLines) {
         if (ln.taken) continue;
-        const g = ln.cover.reduce((a, i) => a + (cov[i] ? 0 : blocks[i].w), 0);
+        const gain = ln.cover.reduce((a, i) => a + (cov[i] ? 0 : blocks[i].w), 0);
         const c = ln.links.reduce((a, l) => a + cost(l), 0);
-        if (g / c > bs) {
-          bs = g / c;
+        if (gain / c > bs) {
+          bs = gain / c;
           best = ln;
-          bg = g;
+          bg = gain;
         }
       }
-      if (!best || bg / famW / (best.len / 1000) < P.latticeMinGainPerKm) break;
+      if (!best || bg / (best.len / 1000) < P.latticeMinGainAbs) break;
       best.taken = true;
       for (const i of best.cover) cov[i] = 1;
       for (const l of best.links) select(l);
       chosen++;
     }
     // alternate directions across the family, in order of position
-    const axis = fam === 'NS' ? [0, 1] : fam === 'EW' ? [1, 0] : fam === 'dtA' ? [Math.cos((DT.angle * Math.PI) / 180), Math.sin((DT.angle * Math.PI) / 180)] : [-Math.sin((DT.angle * Math.PI) / 180), Math.cos((DT.angle * Math.PI) / 180)];
+    const rad = (g * Math.PI) / 180;
+    const axis = fam.endsWith('a') ? [Math.cos(rad), Math.sin(rad)] : [-Math.sin(rad), Math.cos(rad)];
     const normal = [-axis[1], axis[0]];
     const taken = famLines.filter((l) => l.taken);
     const off = (ln) => {
@@ -545,7 +633,7 @@ function fillGaps() {
         best = pc;
       }
     }
-    if (!best || pieceGain(best) / W / (best.len / 1000) < P.fillMinGainPerKm) break;
+    if (!best || pieceGain(best) / (best.len / 1000) < P.fillMinGainAbs) break;
     best.taken = true;
     for (const l of best.links)
       if (!selected.has(l)) {
@@ -556,6 +644,182 @@ function fillGaps() {
   console.log(`gap filling: ${(added / 1000).toFixed(1)} km added, coverage ${(coveredW / W).toFixed(3)}`);
 }
 console.log(`corridors: ${selected.size} links, ${Math.round([...selected].reduce((a, l) => a + l.len, 0) / 1000)} km, coverage ${(coveredW / W).toFixed(3)}`);
+
+// Express lines along freeways: each freeway carriageway becomes a one-way
+// express line. It connects to the local lattice only at chosen interchanges
+// (busiest crossings first, at most one per expressSpacingKm); elsewhere it
+// passes over or under the local lines.
+function splitLink(l, i, pt) {
+  const n = gnode(pt);
+  if (!n.links) n.links = [];
+  const p1 = [...l.pts.slice(0, i + 1), pt];
+  const p2 = [pt, ...l.pts.slice(i + 1)];
+  const mk = (pts, a, b) => ({ ...l, id: links.length, pts, len: polylineLength(pts), a, b, cover: blocksNear(pts, P.coverLink), dead: false, children: null });
+  const l1 = mk(p1, l.a, n);
+  links.push(l1);
+  const l2 = mk(p2, n, l.b);
+  links.push(l2);
+  l.a.links = l.a.links.filter((x) => x !== l).concat([l1]);
+  l.b.links = l.b.links.filter((x) => x !== l).concat([l2]);
+  n.links.push(l1, l2);
+  if (selected.has(l)) {
+    selected.delete(l);
+    selected.add(l1);
+    selected.add(l2);
+  }
+  l.dead = true;
+  l.children = [l1, l2];
+  return n;
+}
+function liveAt(l, pt) {
+  // the current (unsplit) piece of a link that contains pt
+  while (l.dead) l = l.children.find((c) => polyDist(pt, c.pts) < 0.5) || l.children[0];
+  return l;
+}
+function segIndexAt(l, pt) {
+  let bi = 0;
+  let bd = Infinity;
+  for (let i = 1; i < l.pts.length; i++) {
+    const d = pointSegDist(pt, l.pts[i - 1], l.pts[i]);
+    if (d < bd) {
+      bd = d;
+      bi = i - 1;
+    }
+  }
+  return bi;
+}
+let interchanges = 0;
+function addExpress() {
+  // freeway carriageways, chained by name
+  const seen = new Set();
+  const chains = [];
+  for (const l0 of links) {
+    if (!l0.freeway || seen.has(l0)) continue;
+    seen.add(l0);
+    const chain = [l0];
+    for (const d of [1, -1]) {
+      let cur = l0;
+      let end = d === 1 ? l0.b : l0.a;
+      for (;;) {
+        const nx = end.links.filter((m) => m !== cur && m.freeway && m.name === cur.name && !seen.has(m));
+        if (nx.length !== 1) break;
+        seen.add(nx[0]);
+        if (d === 1) chain.push(nx[0]);
+        else chain.unshift(nx[0]);
+        end = nx[0].a === end ? nx[0].b : nx[0].a;
+        cur = nx[0];
+      }
+    }
+    const len = chain.reduce((a, l) => a + l.len, 0);
+    if (len >= P.expressMinKm * 1000) chains.push(chain);
+  }
+  console.log(`express candidates: ${links.filter((l) => l.freeway).length} freeway links, ${chains.length} stretches over ${P.expressMinKm} km (${[...new Set(chains.map((c) => c[0].name))].join(', ')})`);
+  // Crossings with the local lattice. In TIGER a freeway often shares a point
+  // with a street passing over or under it, so crossings show up as shared
+  // nodes; others are plain geometric crossings.
+  const local = [...selected].filter((l) => !l.freeway);
+  const localSet = new Set(local);
+  const bbox = (pts) => {
+    const xs = pts.map((q) => q[0]);
+    const ys = pts.map((q) => q[1]);
+    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  };
+  const lb = local.map((l) => bbox(l.pts));
+  let km = 0;
+  for (const chain of chains) {
+    const xs = [];
+    // walk the chain in order, tracking position
+    let along = 0;
+    let node0 = chain.length > 1 ? (chain[0].b === chain[1].a || chain[0].b === chain[1].b ? chain[0].a : chain[0].b) : chain[0].a;
+    for (const e of chain) {
+      const n1 = e.a === node0 ? e.b : e.a;
+      // shared-node crossing at the far end of this link
+      if (n1.links.some((m) => localSet.has(m))) xs.push({ node: n1, along: along + e.len, act: blocksNear([n1.p], 800).reduce((a2, bi) => a2 + blocks[bi].w, 0) });
+      // geometric crossings inside this link
+      const eb = bbox(e.pts);
+      const cum = cumulative(e.pts);
+      local.forEach((L, k) => {
+        const b = lb[k];
+        if (b[2] < eb[0] || eb[2] < b[0] || b[3] < eb[1] || eb[3] < b[1]) return;
+        for (let i = 1; i < e.pts.length; i++)
+          for (let j = 1; j < L.pts.length; j++) {
+            const A = e.pts[i - 1];
+            const B = e.pts[i];
+            const C = L.pts[j - 1];
+            const D = L.pts[j];
+            if (!segmentsIntersect(A, B, C, D)) continue;
+            const r = sub(B, A);
+            const q = sub(D, C);
+            const den = r[0] * q[1] - r[1] * q[0];
+            const t = ((C[0] - A[0]) * q[1] - (C[1] - A[1]) * q[0]) / den;
+            const pt = add(A, mul(r, t));
+            const pos = e.a === node0 ? cum[i - 1] + dist(A, pt) : e.len - (cum[i - 1] + dist(A, pt));
+            xs.push({ e, L, pt, along: along + pos, act: blocksNear([pt], 800).reduce((a2, bi) => a2 + blocks[bi].w, 0) });
+          }
+      });
+      along += e.len;
+      node0 = n1;
+    }
+    // busiest crossings first, spaced along the line
+    xs.sort((x, y) => y.act - x.act);
+    const chosen = [];
+    for (const x of xs) if (chosen.every((c) => Math.abs(c.along - x.along) >= P.expressSpacingKm * 1000)) chosen.push(x);
+    if (P.debugExpress) console.log(`  ${chain[0].name}: ${(chain.reduce((a2, l) => a2 + l.len, 0) / 1000).toFixed(1)} km, ${xs.length} crossings, ${chosen.length} interchanges`);
+    if (chosen.length < 2) continue; // an express line needs at least two ways on and off
+    const chosenNodes = new Set(chosen.filter((x) => x.node).map((x) => x.node));
+    for (const e of chain) {
+      e.express = true;
+      select(e);
+    }
+    // shared nodes that aren't interchanges: the express line gets its own
+    // node there, so it passes over or under without connecting
+    for (const x of xs) {
+      if (!x.node || chosenNodes.has(x.node)) continue;
+      const n = x.node;
+      const mine = n.links.filter((m) => m.express && chain.includes(m));
+      if (!mine.length) continue;
+      const n2 = { k: `${n.k}x${interchanges}-${mine[0].id}`, p: n.p, segs: [], links: [] };
+      gnodes.set(n2.k, n2);
+      for (const m of mine) {
+        if (m.a === n) m.a = n2;
+        if (m.b === n) m.b = n2;
+        n.links = n.links.filter((y) => y !== m);
+        n2.links.push(m);
+      }
+    }
+    for (const x of chosen) {
+      if (x.node) {
+        interchanges++;
+        continue; // already joined at a shared node
+      }
+      const e = liveAt(x.e, x.pt);
+      const n = splitLink(e, segIndexAt(e, x.pt), x.pt);
+      const L = liveAt(x.L, x.pt);
+      const i = segIndexAt(L, x.pt);
+      const p1 = [...L.pts.slice(0, i + 1), x.pt];
+      const p2 = [x.pt, ...L.pts.slice(i + 1)];
+      const mk = (pts, a, b) => ({ ...L, id: links.length, pts, len: polylineLength(pts), a, b, cover: blocksNear(pts, P.coverLink), dead: false, children: null });
+      const l1 = mk(p1, L.a, n);
+      links.push(l1);
+      const l2 = mk(p2, n, L.b);
+      links.push(l2);
+      L.a.links = L.a.links.filter((y) => y !== L).concat([l1]);
+      L.b.links = L.b.links.filter((y) => y !== L).concat([l2]);
+      n.links.push(l1, l2);
+      if (selected.has(L)) {
+        selected.delete(L);
+        selected.add(l1);
+        selected.add(l2);
+      }
+      L.dead = true;
+      L.children = [l1, l2];
+      interchanges++;
+    }
+    km += chain.reduce((a, l) => a + l.len, 0) / 1000;
+  }
+  console.log(`express lines: ${km.toFixed(1)} km of freeway carriageway, ${interchanges} interchanges`);
+}
+if (P.express) addExpress();
 
 // Close dead ends into loops via the shortest candidate path to another part of the network.
 function selDegree(n) {
@@ -860,7 +1124,7 @@ for (let changed = true; changed; ) {
   }
   let joined = 0;
   let droppedKm = 0;
-  for (let iter = 0; iter < 400; iter++) {
+  for (let iter = 0; iter < 20000; iter++) {
     const br = findBridges();
     if (!br.length) break;
     const b = br[0];
@@ -954,7 +1218,7 @@ function makeRuns() {
     const b = last[1] ? last[0].b : last[0].a;
     if (a === b) continue; // closed ring with no junction (rare): skip
     const names = [...new Set(chain.map(([l]) => l.name))];
-    runs.push({ id: runs.length, chain, name: names.join(' / '), pts, len: polylineLength(pts), a, b, bridge: chain.some(([l]) => l.bridge), freeway: chain.some(([l]) => l.freeway) });
+    runs.push({ id: runs.length, chain, name: names.join(' / '), pts, len: polylineLength(pts), a, b, bridge: chain.some(([l]) => l.bridge), freeway: chain.some(([l]) => l.freeway), express: chain.every(([l]) => l.express) });
   }
   return runs;
 }
@@ -1369,47 +1633,65 @@ function siteNear(p, r = 90) {
 console.log(`plausible station parcels: ${parcels.length}`);
 
 // Junction clearance: room for ramps at each end of a link.
-const X = (n) => (selDegree(n) <= 1 ? 40 : P.rampX);
+const X = (n) => (selDegree(n) <= 1 ? 40 : n.links.some((l) => selected.has(l) && l.express) ? P.rampXExpress : P.rampX);
 const cands = [];
 for (const l of selected) {
+  if (l.express) continue; // no stations on express lines
   const cum = cumulative(l.pts);
   const lo = X(l.a) + P.stationHalfSpan + 15;
   const hi = l.len - X(l.b) - P.stationHalfSpan - 15;
   for (let s = lo; s <= hi; s += 30) {
     const p = pointAlong(l.pts, cum, s);
-    if (lakes.some((r) => pointInRing(p, r)) || !pointInRing(p, city)) continue;
+    if (inWater(p) || !inArea(p)) continue;
     const site = siteNear(p);
-    cands.push({ link: l, s, p, cover: blocksNear([p], P.coverStation), site, factor: site ? 1 : 0.5 });
+    cands.push({ link: l, s, p, cover: blocksNear([p], P.coverStation), site, factor: REGION || site ? 1 : 0.5 }); // parcel data covers Minneapolis only
   }
 }
 const scov = new Uint8Array(blocks.length);
 let scovW = 0;
 const sites = [];
-for (;;) {
-  let best = null;
-  let bs = 0;
-  let bg = 0;
-  for (const c of cands) {
-    if (c.taken) continue;
-    if (sites.some((s) => dist(s.p, c.p) < P.stationMinSep)) {
-      c.taken = true;
+// Lazy greedy (same result as re-scoring every candidate each round, much
+// faster): a candidate's gain can only shrink as stations are added, so keep
+// candidates in a heap by their last known score and only re-score the top.
+{
+  // minimum spacing: stationMinSep, or stationMinSepSparse where people + jobs
+  // are sparse (below sparseAbs per km2)
+  const sepMax = Math.max(P.stationMinSep, P.stationMinSepSparse || 0);
+  const sepAt = (p) => (P.stationMinSepSparse && blocksNear([p], 500).reduce((a, i) => a + blocks[i].w, 0) / (Math.PI * 0.25) < P.sparseAbs ? P.stationMinSepSparse : P.stationMinSep);
+  for (const c of cands) c.sep = sepAt(c.p);
+  const siteGrid = new Map();
+  const gk = (p) => `${Math.floor(p[0] / sepMax)},${Math.floor(p[1] / sepMax)}`;
+  const tooClose = (p, sep) => {
+    const cx = Math.floor(p[0] / sepMax);
+    const cy = Math.floor(p[1] / sepMax);
+    for (let dx = -1; dx <= 1; dx++)
+      for (let dy = -1; dy <= 1; dy++) for (const q of siteGrid.get(`${cx + dx},${cy + dy}`) || []) if (dist(q, p) < Math.max(sep, q.sep || 0)) return true;
+    return false;
+  };
+  const gainOf = (c) => c.cover.reduce((a, i) => a + (scov[i] ? 0 : blocks[i].w), 0);
+  const h = new Heap();
+  for (const c of cands) h.push(-gainOf(c) * c.factor, c);
+  while (h.size) {
+    if (scovW / W >= P.stationTargetCoverage) break;
+    const [negScore, c] = h.pop();
+    if (tooClose(c.p, c.sep)) continue;
+    const g = gainOf(c);
+    const sc = g * c.factor;
+    if (h.size && sc < -h.a[0][0] - 1e-9 && sc < -negScore - 1e-9) {
+      h.push(-sc, c); // stale: re-queue with its current score
       continue;
     }
-    const g = c.cover.reduce((a, i) => a + (scov[i] ? 0 : blocks[i].w), 0);
-    if (g * c.factor > bs) {
-      bs = g * c.factor;
-      best = c;
-      bg = g;
-    }
+    if (g / W < P.stationMinGain) break;
+    sites.push(c);
+    const k = gk(c.p);
+    if (!siteGrid.has(k)) siteGrid.set(k, []);
+    siteGrid.get(k).push(Object.assign([...c.p], { sep: c.sep }));
+    for (const i of c.cover)
+      if (!scov[i]) {
+        scov[i] = 1;
+        scovW += blocks[i].w;
+      }
   }
-  if (!best || bg / W < P.stationMinGain || scovW / W >= P.stationTargetCoverage) break;
-  best.taken = true;
-  sites.push(best);
-  for (const i of best.cover)
-    if (!scov[i]) {
-      scov[i] = 1;
-      scovW += blocks[i].w;
-    }
 }
 console.log(`station sites: ${sites.length}, coverage of people+jobs within ~400 m walk: ${(scovW / W).toFixed(3)}`);
 
@@ -1443,7 +1725,7 @@ function radiusOf(pts) {
   }
   return rmin;
 }
-function mainEdge(from, to, pts, extra) {
+function mainEdge(from, to, pts, extra, vmax = P.vMain) {
   const cum = cumulative(pts);
   const L = cum[cum.length - 1];
   const k = Math.max(1, Math.ceil(L / 150));
@@ -1452,7 +1734,7 @@ function mainEdge(from, to, pts, extra) {
     const piece = slice(pts, cum, (L * i) / k, (L * (i + 1)) / k);
     const next = i === k - 1 ? to : node(piece[piece.length - 1]);
     const r = radiusOf(piece);
-    edge(prev, next, piece, P.vMain, 'main', r < 2000 ? { ...extra, radius: Math.round(Math.max(r, 8)) } : extra);
+    edge(prev, next, piece, vmax, 'main', r < 2000 ? { ...extra, radius: Math.round(Math.max(r, 8)) } : extra);
     prev = next;
   }
 }
@@ -1516,7 +1798,7 @@ for (const b of beams) {
     cur = sm;
     curS = at + H;
   }
-  mainEdge(cur, b.d, slice(b.pts, b.cum, curS, b.len - b.x1), { bridge: b.link.bridge, street: b.link.name });
+  mainEdge(cur, b.d, slice(b.pts, b.cum, curS, b.len - b.x1), { bridge: b.link.bridge, street: b.link.name, express: b.link.express || undefined }, b.link.express ? P.vExpress : P.vMain);
 }
 
 // Junction connectors.
@@ -1558,8 +1840,9 @@ for (const [J, ins] of byNodeIn) {
       }
       const cos = uIn[0] * uOut[0] + uIn[1] * uOut[1];
       const theta = Math.acos(Math.max(-1, Math.min(1, cos))); // 0 = straight on
+      const vFast = bi.link.express || bo.link.express ? P.vExpress : P.vMain;
       if (theta < (25 * Math.PI) / 180) {
-        edge(bi.d, bo.m, [D, M], P.vMain, 'main');
+        edge(bi.d, bo.m, [D, M], bi.link.express && bo.link.express ? P.vExpress : P.vMain, 'main');
         continue;
       }
       // decel lane, curve, accel lane
@@ -1575,9 +1858,9 @@ for (const [J, ins] of byNodeIn) {
       const rEff = Math.max(6, R * Math.tan((Math.PI - theta) / 2));
       const a = node(A);
       const bn = node(Bp);
-      edge(bi.d, a, [D, A], P.vMain, 'rampLane');
+      edge(bi.d, a, [D, A], vFast, 'rampLane');
       edge(a, bn, curve, Math.min(P.vMain, Math.sqrt(P.latAccel * rEff)), 'turn', { radius: Math.round(rEff * 10) / 10 });
-      edge(bn, bo.m, [Bp, M], P.vMain, 'rampLane');
+      edge(bn, bo.m, [Bp, M], vFast, 'rampLane');
       turnRamps++;
     }
   }
@@ -1681,6 +1964,8 @@ const stats = {
   routeMiles: Math.round((routeKm / 1.609) * 10) / 10,
   guidewayMiles: Math.round((beamKm / 1.609) * 10) / 10,
   freewayMiles: Math.round(([...selected].filter((l) => l.freeway).reduce((a, l) => a + l.len, 0) / 1609) * 10) / 10,
+  expressMiles: Math.round(([...selected].filter((l) => l.express).reduce((a, l) => a + l.len, 0) / 1609) * 10) / 10,
+  interchanges,
   crossings: [...selNodes()].filter((n) => selDegree(n) >= 4).length,
   tees: [...selNodes()].filter((n) => selDegree(n) === 3).length,
   streets: new Set([...selected].map((l) => l.name)).size,
@@ -1707,7 +1992,9 @@ const out = {
     meanWalkM: Math.round(walkSum / W),
     accessS: { walk: Math.round(walkSum / W / ACCESS.walk), bike: Math.round(bikeSum / W), best: Math.round(bestSum / W) },
   },
-  geo: { city: city.map(r1), lakes: Object.fromEntries(Object.entries(geo.lakes).map(([k, r]) => [k, r.map(project).map(r1)])), river: river.map((l) => l.map(r1)) },
+  geo: REGION
+    ? { city: [], areas: areaRings.map((r) => r.map(r1)), lakes: Object.fromEntries(waterPolys.map((poly, i) => [`w${i}`, poly[0].map(r1)])), river: [] }
+    : { city: city.map(r1), lakes: Object.fromEntries(Object.entries(geo.lakes).map(([k, r]) => [k, r.map(project).map(r1)])), river: river.map((l) => l.map(r1)) },
   corridors: [...selected].map((l) => ({ name: l.name, oneway: l.oneway !== 'B', bridge: l.bridge, pts: l.pts.map(r1) })),
   nodes: fNodes,
   edges: fEdges,
