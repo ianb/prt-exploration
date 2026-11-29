@@ -270,6 +270,7 @@ for (const s of streets) {
   const n = norm(s.ST_CONCAT);
   for (const path of s.paths) nameLen.set(n, (nameLen.get(n) || 0) + polylineLength(path.map(project)));
 }
+const segSeen = new Set();
 for (const s of streets) {
   if (/Parkway|Pkwy|Victory Memorial/i.test(s.ST_CONCAT || '')) continue;
   const freeway = ['1100', '2100'].includes(s.FUNCTIONAL) || s.ROUTE_SYS === '01';
@@ -283,6 +284,10 @@ for (const s of streets) {
     seg.a = gnode(pts[0]);
     seg.b = gnode(pts[pts.length - 1]);
     if (seg.a === seg.b) continue;
+    // the same piece of road listed twice (concurrent routes split differently)
+    const dk = [seg.a.k, seg.b.k].sort().join('|') + '|' + Math.round(polylineLength(pts) / 10);
+    if (segSeen.has(dk)) continue;
+    segSeen.add(dk);
     seg.a.segs.push(seg);
     seg.b.segs.push(seg);
     segs.push(seg);
@@ -566,6 +571,7 @@ function latticeSelect() {
   });
   console.log(`blocks by street grid: ${GRIDS.map((g) => `${g} deg: ${regime.filter((x) => x === g).length}`).join(', ')}`);
   let chosen = 0;
+  let lineSeq = 0;
   for (const fam of fams) {
     const famLines = lines.filter((l) => l.fam === fam);
     const g = parseInt(fam, 10);
@@ -603,8 +609,28 @@ function latticeSelect() {
       return m[0] * normal[0] + m[1] * normal[1];
     };
     taken.sort((x, y) => off(x) - off(y));
+    // alternate with the nearest parallel line that overlaps along the axis
+    // (in a region, the next line by offset may be in another city)
+    const along = (ln) => {
+      const v = ln.pts.map((q) => q[0] * axis[0] + q[1] * axis[1]);
+      return [Math.min(...v), Math.max(...v)];
+    };
+    const signs = new Map();
     taken.forEach((ln, k) => {
-      const sign = k % 2 === 0 ? 1 : -1;
+      const [a0, a1] = along(ln);
+      let sign = 1;
+      for (let j = k - 1; j >= 0; j--) {
+        const o = taken[j];
+        if (off(ln) - off(o) > 3 * maxSpacing) break;
+        const [b0, b1] = along(o);
+        if (Math.min(a1, b1) - Math.max(a0, b0) > 0.3 * Math.min(a1 - a0, b1 - b0)) {
+          sign = -signs.get(o);
+          break;
+        }
+      }
+      signs.set(ln, sign);
+      lineSeq++;
+      for (const l of ln.links) l.lineId = lineSeq;
       for (const l of ln.links) {
         const d = sub(l.pts[l.pts.length - 1], l.pts[0]);
         l.pref = (d[0] * axis[0] + d[1] * axis[1] > 0) === sign > 0 ? 1 : -1;
@@ -710,7 +736,10 @@ function addExpress() {
       let cur = l0;
       let end = d === 1 ? l0.b : l0.a;
       for (;;) {
-        const nx = end.links.filter((m) => m !== cur && m.freeway && m.name === cur.name && !seen.has(m) && inStudy(m));
+        const fw = end.links.filter((m) => m !== cur && m.freeway && !seen.has(m) && inStudy(m));
+        // same freeway; where concurrent routes swap names, the only freeway way on
+        const same = fw.filter((m) => m.name === cur.name);
+        const nx = same.length ? same : fw.length === 1 && end.links.filter((m) => m !== cur && m.freeway).length === 1 ? fw : [];
         if (nx.length !== 1) break;
         seen.add(nx[0]);
         if (d === 1) chain.push(nx[0]);
@@ -869,7 +898,7 @@ function addExpress() {
       for (let x = cx - 1; x <= cx + 1; x++)
         for (let y = cy - 1; y <= cy + 1; y++)
           for (const o of grid.get(`${x},${y}`) || []) {
-            if (o.chainId === l.chainId || o.name !== l.name) continue;
+            if (o.chainId === l.chainId) continue;
             const d = polyDist(m, o.pts);
             if (d < bd && d > 5) {
               bd = d;
@@ -877,6 +906,21 @@ function addExpress() {
             }
           }
       if (!best) continue;
+      // the twin runs alongside (parallel), not across
+      {
+        const bc = cumulative(best.pts);
+        let bs = 0;
+        let bdd = Infinity;
+        for (let d2 = 0; d2 <= best.len; d2 += 10) {
+          const dd = dist(pointAlong(best.pts, bc, d2), m);
+          if (dd < bdd) {
+            bdd = dd;
+            bs = d2;
+          }
+        }
+        const td = dirAt(best.pts, bc, bs);
+        if (Math.abs(td[0] * dv[0] + td[1] * dv[1]) < 0.9) continue;
+      }
       // nearest point on the twin, approximated by its nearest vertex/segment
       let np = best.pts[0];
       let nd = Infinity;
@@ -1302,7 +1346,7 @@ function makeRuns() {
     const b = last[1] ? last[0].b : last[0].a;
     if (a === b) continue; // closed ring with no junction (rare): skip
     const names = [...new Set(chain.map(([l]) => l.name))];
-    runs.push({ id: runs.length, chain, name: names.join(' / '), pts, len: polylineLength(pts), a, b, bridge: chain.some(([l]) => l.bridge), freeway: chain.some(([l]) => l.freeway), express: chain.every(([l]) => l.express), fixedDir: chain.some(([l]) => l.fixedDir) });
+    runs.push({ id: runs.length, chain, name: names.join(' / '), pts, len: polylineLength(pts), a, b, bridge: chain.some(([l]) => l.bridge), freeway: chain.some(([l]) => l.freeway), express: chain.every(([l]) => l.express), fixedDir: chain.some(([l]) => l.fixedDir), lineId: majorityLine(chain) });
   }
   return runs;
 }
@@ -1355,6 +1399,14 @@ class Heap {
   }
 }
 
+function majorityLine(chain) {
+  const m = new Map();
+  for (const [l] of chain) if (l.lineId) m.set(l.lineId, (m.get(l.lineId) || 0) + l.len);
+  let best = 0;
+  let bl = 0;
+  for (const [k, v] of m) if (v > bl) [best, bl] = [k, v];
+  return best;
+}
 // Orient runs. `init` = starting directions (1 = a->b, -1 = b->a) or null.
 function orient(runs, init) {
   const jn = [...new Set(runs.flatMap((r) => [r.a, r.b]))];
@@ -1442,6 +1494,32 @@ function orient(runs, init) {
   // reachable.
   if (init) {
     let agreed = 0;
+    // whole lattice lines first, so a street doesn't end up running both ways
+    const groups = new Map();
+    runs.forEach((r, k) => {
+      if (!r.lineId) return;
+      if (!groups.has(r.lineId)) groups.set(r.lineId, []);
+      groups.get(r.lineId).push(k);
+    });
+    let groupOk = 0;
+    for (let sweep = 0; sweep < 4; sweep++) {
+      groupOk = 0;
+      let changed = false;
+      for (const ks of groups.values()) {
+        const old = ks.map((k) => dir[k]);
+        if (ks.every((k) => dir[k] === init[k])) {
+          groupOk++;
+          continue;
+        }
+        for (const k of ks) dir[k] = init[k];
+        if (sccCount().nc === 1) {
+          groupOk++;
+          changed = true;
+        } else ks.forEach((k, i) => (dir[k] = old[i]));
+      }
+      if (!changed) break;
+    }
+    console.log(`lattice lines set whole to their alternating direction: ${groupOk} of ${groups.size}`);
     for (let sweep = 0; sweep < 3; sweep++) {
       let changed = false;
       for (let k = 0; k < runs.length; k++) {
@@ -1515,6 +1593,28 @@ function orient(runs, init) {
   let best = objective();
   const start = best;
   let flips = 0;
+  // whole-line moves: reverse every run of a lattice line together
+  {
+    const groups = new Map();
+    runs.forEach((r, k) => {
+      if (!r.lineId) return;
+      if (!groups.has(r.lineId)) groups.set(r.lineId, []);
+      groups.get(r.lineId).push(k);
+    });
+    for (let sweep = 0; sweep < 2; sweep++) {
+      let improved = false;
+      for (const ks of groups.values()) {
+        for (const k of ks) dir[k] = -dir[k];
+        const o = objective();
+        if (o < best) {
+          best = o;
+          flips++;
+          improved = true;
+        } else for (const k of ks) dir[k] = -dir[k];
+      }
+      if (!improved) break;
+    }
+  }
   for (let sweep = 0; sweep < P.orientSweeps; sweep++) {
     let improved = false;
     for (let k = 0; k < runs.length; k++) {
