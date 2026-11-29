@@ -1588,6 +1588,7 @@ function directedShortcuts() {
     count++;
   }
   console.log(`directed shortcuts: ${count} added, ${(added / 1000).toFixed(1)} km`);
+  return count;
 }
 
 let beams;
@@ -1600,10 +1601,12 @@ let beams;
   });
   let dir = orient(runs, P.layout === 'lattice' ? prefInit : null);
   setLinkDirs(runs, dir);
-  directedShortcuts();
-  runs = makeRuns();
-  dir = orient(runs, runDirsFromLinks(runs));
-  setLinkDirs(runs, dir);
+  if (directedShortcuts()) {
+    // new links: orient again, starting from the directions found so far
+    runs = makeRuns();
+    dir = orient(runs, runDirsFromLinks(runs));
+    setLinkDirs(runs, dir);
+  }
   // replace the selection by runs; node.links must point at runs now
   for (const n of gnodes.values()) n.links = n.links.filter((l) => !selected.has(l));
   selected.clear();
