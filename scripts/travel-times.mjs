@@ -47,19 +47,25 @@ const median = (xs) => {
   return s[s.length >> 1];
 };
 
+// measureFrom / measureTo (minutes): only count trips requested in that
+// window, so the result isn't skewed toward short trips that finish early
+// (run `minutes` long enough past measureTo for long trips to finish).
+const measureFrom = (opts.measureFrom ?? 0) * 60;
+const measureTo = (opts.measureTo ?? Infinity) * 60;
+delete opts.measureFrom;
+delete opts.measureTo;
 const sim = new Sim(net, opts);
-const warm = 15 * 60; // ignore trips that started in the first 15 minutes
 const steps = Math.round((minutes * 60) / sim.p.dt);
 for (let i = 0; i < steps; i++) sim.step();
 const prt = bands.map(() => ({ door: [], ride: [], wait: [] }));
-for (const [m, wait, ride] of sim.tripLog) {
+const measured = sim.tripLog.filter((r) => r[7] >= measureFrom && r[7] < measureTo);
+for (const [m, wait, ride] of measured) {
   const b = bandOf(m / 1000);
   if (b < 0) continue;
   prt[b].door.push(2 * ACCESS_S + 2 * BIKE_DWELL + wait + ride);
   prt[b].ride.push(ride);
   prt[b].wait.push(wait);
 }
-void warm;
 
 // Survey benchmark. Trip distance in the survey is the route travelled; convert
 // to straight-line with the usual city factor of ~1.3.
@@ -118,6 +124,6 @@ bands.forEach(([a, b], i) => {
   row.push(String(prt[i].door.length).padStart(8));
   console.log(row.join(' '));
 });
-const rs = routeStats(sim.tripLog);
+const rs = routeStats(measured);
 console.log(`\nRoute: mean straight-line ${rs.meanStraightKm.toFixed(2)} km, mean guideway ${rs.meanGuidewayKm.toFixed(2)} km; guideway/straight ratio mean ${rs.ratioMean.toFixed(2)}, median ${rs.ratioMedian.toFixed(2)}`);
 console.log(`Speed: line top speed ${(sim.p.vMain * 3.6).toFixed(0)} km/h; average while moving ${rs.movingKmh.toFixed(1)} km/h; over the whole ride ${rs.rideKmh.toFixed(1)} km/h along the guideway, ${rs.straightRideKmh.toFixed(1)} km/h as the crow flies`);
