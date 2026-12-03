@@ -69,6 +69,8 @@ Other networks open with `?net=`: `?net=grid` for the original half-mile grid,
 
 - `src/geo.js`: projection and geometry helpers
 - `src/sim.js`: the simulator, which runs in Node and in the browser
+- `scripts/build-city.sh`: builds the Minneapolis network in two passes (layout, simulate the peak, then add relief lines near the busiest guideway).
+- `scripts/edge-loads.mjs`: vehicles/hour on every piece of guideway from a simulation.
 - `scripts/build-street-network.mjs`: the street layout, stations,
   junctions and coverage
 - `scripts/build-network.mjs`: the original half-mile grid

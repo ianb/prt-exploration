@@ -4,7 +4,8 @@
 // only go where those streets go, and crosses the river only on existing
 // street bridges. The layout is chosen automatically:
 //
-//  1. Candidate links: street pieces between intersections (parkways excluded).
+//  1. Candidate links: street pieces between intersections (parkways excluded),
+//     plus straight park crossings joining a street's two ends across a park.
 //  2. Corridors: grown greedily from the busiest link, each step adding the
 //     connected link that brings the most new people + jobs within a short
 //     walk per km of guideway, with a bonus for continuing along the same
@@ -62,10 +63,20 @@ const P = {
   express: 0, // 1 = add express lines along freeways (no stations, connected to the lattice at interchanges)
   vExpress: 25, // m/s express design speed (56 mph)
   expressSpacingKm: 2.5, // at most one interchange per this distance along an express line
+  interchangeMinSep: 400, // m between interchanges of different express lines
+  interchangeClear: 100, // m from an interchange to the nearest intersection on the crossed street
   expressMinKm: 3, // freeway stretches shorter than this aren't used // extra one-way street length added where one-way routes are much longer than street routes
   turnPenalty: 250, // m added per change of street when closing loops, so lines run straight on
   rampX: 70, // m from junction centre to diverge / merge points
   rampRadius: 30,
+  loads: '', // optional out/loads-<net>.json from scripts/edge-loads.mjs: add relief lines near busy guideway
+  reliefVph: 500, // guideway carrying more than this (vehicles/hour) is busy
+  reliefRadius: 700, // m, places this close to busy guideway get closer line spacing
+  reliefFactor: 0.5, // ...this fraction of the usual spacing
+  reliefMinSpacing: 200, // m, but never closer than this
+  parkways: 0, // 1 = allow parkways (the Grand Rounds); they curve round the lakes, and as one-way lines they made routes longer
+  parkJumpMax: 1200, // m, longest straight connection joining a street across a park or similar gap
+  parkJumpAngle: 20, // degrees, how closely the two street ends must line up
   twoWayBridges: 1, // runs that cross water get a beam each way (bridges are wide, and few)
   twinOffset: 3, // m each side of the street centreline
   stationHalfSpan: 85, // diverge-to-centre (m): 60 m to brake from 15 m/s, 60 m to accelerate back
@@ -273,7 +284,7 @@ for (const s of streets) {
 }
 const segSeen = new Set();
 for (const s of streets) {
-  if (/Parkway|Pkwy|Victory Memorial/i.test(s.ST_CONCAT || '')) continue;
+  if (!P.parkways && /Parkway|Pkwy|Victory Memorial/i.test(s.ST_CONCAT || '')) continue;
   const freeway = ['1100', '2100'].includes(s.FUNCTIONAL) || s.ROUTE_SYS === '01';
   const local = !s.FUNCTIONAL && !freeway && !REGION; // TIGER can't tell arterials from local streets
   if (REGION && !s.FUNCTIONAL && (nameLen.get(norm(s.ST_CONCAT)) || 0) < P.localMinKm * 1000) continue;
@@ -293,6 +304,63 @@ for (const s of streets) {
     seg.b.segs.push(seg);
     segs.push(seg);
   }
+}
+// Park crossings: where a street stops (at a park, a lake shore, a rail yard)
+// and the same street carries on in line a little further, join the two ends
+// with a straight piece of guideway. It mustn't cross water.
+let parkJumps = 0;
+if (P.parkJumpMax > 0) {
+  const ends = [...gnodes.values()].filter((n) => n.segs.length === 1 && !n.segs[0].freeway);
+  const outward = (n) => {
+    const sg = n.segs[0];
+    const pts = sg.a === n ? [...sg.pts].reverse() : sg.pts; // ends at n
+    const q = pts[Math.max(0, pts.length - 1 - 3)]; // a few points back, for a stable bearing
+    const d = sub(n.p, q);
+    const L = Math.hypot(d[0], d[1]) || 1;
+    return [d[0] / L, d[1] / L];
+  };
+  const byName = new Map();
+  for (const n of ends) {
+    const k = n.segs[0].name;
+    if (!byName.has(k)) byName.set(k, []);
+    byName.get(k).push(n);
+  }
+  const cosMax = Math.cos((P.parkJumpAngle * Math.PI) / 180);
+  const crossesRiver = (a, b) => river.some((l) => l.some((q, i) => i > 0 && segmentsIntersect(a, b, l[i - 1], q)));
+  const wet = (a, b) => {
+    const n = Math.ceil(dist(a, b) / 20);
+    for (let i = 1; i < n; i++) if (inWater(add(a, mul(sub(b, a), i / n)))) return true;
+    return crossesRiver(a, b);
+  };
+  const done = new Set();
+  for (const [, list] of byName)
+    for (const a of list) {
+      if (done.has(a)) continue;
+      const da = outward(a);
+      let best = null;
+      let bd = Infinity;
+      for (const b of list) {
+        if (b === a || done.has(b) || b.segs[0] === a.segs[0]) continue;
+        const v = sub(b.p, a.p);
+        const L = Math.hypot(v[0], v[1]);
+        if (L < 30 || L > P.parkJumpMax || L >= bd) continue;
+        const u = [v[0] / L, v[1] / L];
+        const db = outward(b);
+        if (da[0] * u[0] + da[1] * u[1] < cosMax || -(db[0] * u[0] + db[1] * u[1]) < cosMax) continue;
+        if (wet(a.p, b.p) || !inArea(mul(add(a.p, b.p), 0.5))) continue;
+        best = b;
+        bd = L;
+      }
+      if (!best) continue;
+      done.add(a).add(best);
+      const s0 = a.segs[0];
+      const seg = { id: segs.length, name: s0.name, local: s0.local, freeway: false, park: true, pts: [a.p, best.p], oneway: 'B', a, b: best };
+      a.segs.push(seg);
+      best.segs.push(seg);
+      segs.push(seg);
+      parkJumps++;
+    }
+  console.log(`park crossings: ${parkJumps} street ends joined across a gap (up to ${P.parkJumpMax} m)`);
 }
 // Chain segments into links between intersections (or name changes).
 const links = [];
@@ -535,11 +603,31 @@ function latticeSelect() {
   const fams = GRIDS.flatMap((g) => [`${g}a`, `${g}b`]);
   // local spacing target from activity density (people + jobs per km2)
   const densAt = (p) => blocksNear([p], 500).reduce((a, i) => a + blocks[i].w, 0) / (Math.PI * 0.25);
+  // Busy guideway (from a simulation, scripts/edge-loads.mjs): lines near it
+  // are packed closer, so parallel streets get relief lines.
+  const hot = new Map();
+  if (P.loads) {
+    const L = JSON.parse(fs.readFileSync(P.loads));
+    for (const [x, y, vph] of L.pts) {
+      if (vph < P.reliefVph) continue;
+      const k = `${Math.floor(x / 250)},${Math.floor(y / 250)}`;
+      if (!hot.has(k)) hot.set(k, []);
+      hot.get(k).push([x, y]);
+    }
+    console.log(`relief: ${[...hot.values()].reduce((a, l) => a + l.length, 0)} guideway points over ${P.reliefVph} vehicles/hour in ${P.loads}`);
+  }
+  const nearHot = (p) => {
+    const cx = Math.floor(p[0] / 250);
+    const cy = Math.floor(p[1] / 250);
+    for (let dx = -2; dx <= 2; dx++)
+      for (let dy = -2; dy <= 2; dy++) for (const q of hot.get(`${cx + dx},${cy + dy}`) || []) if (dist(p, q) < P.reliefRadius) return true;
+    return false;
+  };
   const spacingAt = (p) => {
     const d = densAt(p);
-    if (d > P.denseAbs) return P.latticeSpacingDense;
-    if (d < P.sparseAbs) return P.latticeSpacingSparse;
-    return P.latticeSpacing;
+    let sp = d > P.denseAbs ? P.latticeSpacingDense : d < P.sparseAbs ? P.latticeSpacingSparse : P.latticeSpacing;
+    if (hot.size && nearHot(p)) sp = Math.max(P.reliefMinSpacing, sp * P.reliefFactor);
+    return sp;
   };
   const blockSpacing = blocks.map((b) => (b.w > 0 ? spacingAt(b.p) : P.latticeSpacing));
   const maxSpacing = Math.max(P.latticeSpacing, P.latticeSpacingSparse, P.latticeSpacingDense);
@@ -777,6 +865,11 @@ function addExpress() {
       }
   });
   let km = 0;
+  const takenX = [];
+  const norm2 = (v) => {
+    const L = Math.hypot(v[0], v[1]) || 1;
+    return [v[0] / L, v[1] / L];
+  };
   for (const chain of chains) {
     const xs = [];
     // walk the chain in order, tracking position
@@ -785,7 +878,7 @@ function addExpress() {
     for (const e of chain) {
       const n1 = e.a === node0 ? e.b : e.a;
       // shared-node crossing at the far end of this link
-      if (n1.links.some((m) => localSet.has(m))) xs.push({ node: n1, along: along + e.len, act: blocksNear([n1.p], 800).reduce((a2, bi) => a2 + blocks[bi].w, 0) });
+      if (n1.links.some((m) => localSet.has(m))) xs.push({ node: n1, pt: n1.p, dir: norm2(sub(e.pts[e.pts.length - 1], e.pts[0])), along: along + e.len, act: blocksNear([n1.p], 800).reduce((a2, bi) => a2 + blocks[bi].w, 0) });
       // geometric crossings inside this link (spatial index of local segments)
       const cum = cumulative(e.pts);
       const seenPair = new Set();
@@ -807,7 +900,9 @@ function addExpress() {
             const t = ((C[0] - A[0]) * q[1] - (C[1] - A[1]) * q[0]) / den;
             const pt = add(A, mul(r, t));
             const pos = e.a === node0 ? cum[i - 1] + dist(A, pt) : e.len - (cum[i - 1] + dist(A, pt));
-            xs.push({ e, L, pt, along: along + pos, act: blocksNear([pt], 800).reduce((a2, bi) => a2 + blocks[bi].w, 0) });
+            // room for ramps: not right next to an intersection on the crossed street
+            if (Math.min(dist(pt, L.pts[0]), dist(pt, L.pts[L.pts.length - 1])) < P.interchangeClear) continue;
+            xs.push({ e, L, pt, dir: norm2(r), along: along + pos, act: blocksNear([pt], 800).reduce((a2, bi) => a2 + blocks[bi].w, 0) });
           }
       }
       along += e.len;
@@ -816,9 +911,14 @@ function addExpress() {
     // busiest crossings first, spaced along the line
     xs.sort((x, y) => y.act - x.act);
     const chosen = [];
-    for (const x of xs) if (chosen.every((c) => Math.abs(c.along - x.along) >= P.expressSpacingKm * 1000)) chosen.push(x);
+    // ...and apart from other express lines' interchanges (two freeways that
+    // meet would otherwise drop ramps onto the same few metres of street);
+    // a parallel twin carriageway may share the crossing
+    const clashes = (x) => takenX.some((c) => dist(c.pt, x.pt) < P.interchangeMinSep && Math.abs(c.dir[0] * x.dir[0] + c.dir[1] * x.dir[1]) < 0.9);
+    for (const x of xs) if (!clashes(x) && chosen.every((c) => Math.abs(c.along - x.along) >= P.expressSpacingKm * 1000)) chosen.push(x);
     if (P.debugExpress) console.log(`  ${chain[0].name}: ${(chain.reduce((a2, l) => a2 + l.len, 0) / 1000).toFixed(1)} km, ${xs.length} crossings, ${chosen.length} interchanges`);
     if (chosen.length < 2) continue; // an express line needs at least two ways on and off
+    takenX.push(...chosen);
     const chosenNodes = new Set(chosen.filter((x) => x.node).map((x) => x.node));
     for (const e of chain) {
       e.express = true;

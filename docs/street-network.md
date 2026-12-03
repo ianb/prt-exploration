@@ -401,3 +401,59 @@ Results at 7,500 trips/hour (60 minutes):
 - A bigger fleet alone doesn't fix the hotspot.
 - The University area at the evening peak is the network's stadium every
   weekday. It wants a larger station, or several, and more ways in.
+
+## Park crossings and relief lines
+
+Two additions to how the layout is chosen:
+
+- **Park crossings.** Where a street stops at a park (or a rail yard, or
+  similar) and carries on in line within 1.2 km, a straight piece of guideway
+  joins the two ends. It must not cross a lake or the river. Minneapolis gets
+  91 of these.
+- **Relief lines.** The city network is now built in two passes
+  (`scripts/build-city.sh`).
+  - The first pass lays out the lattice as before.
+  - The evening peak is then simulated on it, and `scripts/edge-loads.mjs`
+    records vehicles per hour on every piece of guideway.
+  - The second pass halves the line spacing within 700 m of guideway carrying
+    more than 500 vehicles/hour. The lattice then adds parallel lines there,
+    and stations follow the lines. The floor is 200 m spacing.
+
+Evening peak, 7,500 trips/hour, median door-to-door minutes:
+
+| network | 1–2 km | 2–3 km | 3–5 km | 5–8 km | 8–15 km | route / straight line | walk coverage (¼ mi) | stations | miles |
+|---|---|---|---|---|---|---|---|---|---|
+| before | 14.9 | 16.9 | 19.2 | 22.9 | 28.5 | 2.57 | 80.3% | 384 | 190.8 |
+| park crossings | 15.2 | 17.1 | 19.6 | 23.4 | 27.9 | 2.84 | 85.0% | 396 | 199.1 |
+| park crossings + relief (now the default) | 14.6 | 16.4 | 18.7 | 22.7 | 26.6 | 2.53 | 86.4% | 413 | 199.0 |
+| + parkways | 16.1 | 18.1 | 20.2 | 24.2 | 32.6 | 3.04 | 84.7% | 403 | 204 |
+
+What the runs showed:
+
+- Park crossings reach about six more percent of people within a quarter
+  mile. Taken alone they add a little to ride times.
+- With relief lines, the network is faster in every distance band, on about
+  the same mileage.
+- Some of the difference between variants is how the direction search
+  happens to settle, so a half-minute difference is near the noise.
+- Parkways (the Grand Rounds) are still left out by default (`--parkways=1`
+  allows them). They wind round the lakes, and as one-way lines they made
+  routes much longer. They also left the fleet short, so fewer trips were
+  completed.
+- **Load is not near capacity.** The busiest guideway carries about
+  1,350–1,600 vehicles/hour (3rd Avenue, Washington Avenue, 26th Street).
+  That is about a fifth of a line's capacity at half-second headways. Relief
+  lines help because riders get shorter, more direct routes, not because
+  lines were full.
+
+## Express interchanges kept apart
+
+On the regional express network, I-35W and Hwy 62 each put an interchange on
+Nicollet Avenue within about 60 m of each other. Their ramps were 5 m long,
+taken at 3 m/s, and they were where most crawling and deadlocks happened.
+
+- Interchanges of different express lines must now be at least 400 m apart
+  (`interchangeMinSep`). A twin carriageway running parallel can still share
+  a crossing.
+- A crossing in the middle of a street block needs 100 m clear of the cross
+  street's intersections (`interchangeClear`).
