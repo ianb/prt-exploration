@@ -5,7 +5,8 @@
 #   ws  wider lines and stations at least 600 m apart there
 # Each with and without express lines along the freeways (x suffix).
 cd "$(dirname "$0")/.."
-B="node --max-old-space-size=5000 scripts/build-street-network.mjs --region=1 --gridAngles=60,34 --orientSweeps=5"
+# two-way upgrades (--twinKm) are off for the region for now: each round tries every run, slow at this size
+B="node --max-old-space-size=5000 scripts/build-street-network.mjs --region=1 --gridAngles=60,34 --orientSweeps=5 --twinKm=0"
 E="--sparseAbs=0 --latticeMinGainAbs=600 --fillMinGainAbs=500 --fillKm=250"
 S="--sparseAbs=2500 --fillKm=80"
 build() { n=$1; shift; $B --out=$n "$@" > out/build-$n.log 2>&1 && node --max-old-space-size=4000 scripts/build-demand-tbi.mjs --net=$n --region > /dev/null; }

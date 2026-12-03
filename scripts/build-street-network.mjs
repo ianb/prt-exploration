@@ -77,6 +77,8 @@ const P = {
   parkways: 0, // 1 = allow parkways (the Grand Rounds); they curve round the lakes, and as one-way lines they made routes longer
   parkJumpMax: 1200, // m, longest straight connection joining a street across a park or similar gap
   parkJumpAngle: 20, // degrees, how closely the two street ends must line up
+  twinKm: 12, // budget of runs given a beam each way where that shortens routes most (km of street)
+  twinMinGain: 0.002, // ...each must cut the weighted route ratio by at least this fraction per km
   twoWayBridges: 1, // runs that cross water get a beam each way (bridges are wide, and few)
   twinOffset: 3, // m each side of the street centreline
   stationHalfSpan: 85, // diverge-to-centre (m): 60 m to brake from 15 m/s, 60 m to accelerate back
@@ -1532,7 +1534,7 @@ class Heap {
   }
 }
 
-const twoWay = (r) => P.twoWayBridges && r.bridge && !r.express;
+const twoWay = (r) => r.twin2 || (P.twoWayBridges && r.bridge && !r.express);
 function majorityLine(chain) {
   const m = new Map();
   for (const [l] of chain) if (l.lineId) m.set(l.lineId, (m.get(l.lineId) || 0) + l.len);
@@ -1676,7 +1678,26 @@ function orient(runs, init) {
     return wN.length - 1;
   };
   const sources = Array.from({ length: 60 }, pick);
-  function objective() {
+  // spread-out sources for the two-way upgrade step: the busiest junction in
+  // each cell of a grid sized for about 80 cells with activity
+  const spread = (() => {
+    const live = jn.map((j, i) => i).filter((i) => wN[i] > 0);
+    const xs = live.map((i) => jn[i].p[0]);
+    const ys = live.map((i) => jn[i].p[1]);
+    const area = (Math.max(...xs) - Math.min(...xs)) * (Math.max(...ys) - Math.min(...ys));
+    for (let cell = Math.sqrt(area / 80); ; cell *= 1.15) {
+      const best = new Map();
+      for (const i of live) {
+        const k = `${Math.floor(jn[i].p[0] / cell)},${Math.floor(jn[i].p[1] / cell)}`;
+        if (!best.has(k) || wN[i] > wN[best.get(k)]) best.set(k, i);
+      }
+      if (best.size <= 90) return [...best.values()];
+    }
+  })();
+  // objective(): activity-weighted route / straight-line ratio from the
+  // sampled sources; objective(spread, 2) squares each ratio, so the worst
+  // detours count most
+  function objective(srcs = sources, pow = 1) {
     const out = jn.map(() => []);
     runs.forEach((r, k) => {
       const [a, b] = dir[k] === 1 ? ends[k] : [ends[k][1], ends[k][0]];
@@ -1703,7 +1724,7 @@ function orient(runs, init) {
       if (c < jn.length) return Infinity;
     }
     let tot = 0;
-    for (const s0 of sources) {
+    for (const s0 of srcs) {
       const d = new Float64Array(jn.length).fill(Infinity);
       d[s0] = 0;
       const h = new Heap();
@@ -1721,7 +1742,7 @@ function orient(runs, init) {
         if (d[i] === Infinity) return Infinity;
         // weight by activity, relative to straight-line distance so long trips don't dominate
         const sl = dist(jn[s0].p, jn[i].p);
-        if (sl > 800) tot += (wN[i] * d[i]) / sl;
+        if (sl > 800) tot += wN[i] * (pow === 1 ? d[i] / sl : (d[i] / sl) ** pow);
       }
     }
     return tot;
@@ -1767,6 +1788,41 @@ function orient(runs, init) {
     if (!improved) break;
   }
   console.log(`directions: ${flips} flips, weighted route ratio ${((100 * best) / start).toFixed(1)}% of the start`);
+  // Two-way upgrades: some barriers (a park, a rail yard, a freeway) are
+  // crossed by only a few lines, and if they all run one way, trips the other
+  // way go far round. Flipping one run at a time can't fix that, so instead
+  // give the runs that help most a beam each way, best gain per km first.
+  if (P.twinKm > 0) {
+    const obj2 = () => objective(spread, 2);
+    let base2 = obj2();
+    const start2 = base2;
+    let used = 0;
+    const picked = [];
+    while (used < P.twinKm * 1000) {
+      let bk = -1;
+      let bg = 0;
+      for (let k = 0; k < runs.length; k++) {
+        const r = runs[k];
+        if (twoWay(r) || r.express || r.len < 50 || used + r.len > P.twinKm * 1000) continue;
+        r.twin2 = true;
+        const o = obj2();
+        r.twin2 = false;
+        const g = (base2 - o) / base2 / (r.len / 1000);
+        if (g > bg) {
+          bg = g;
+          bk = k;
+        }
+      }
+      if (bk < 0 || bg < P.twinMinGain) break;
+      const r = runs[bk];
+      r.twin2 = true;
+      base2 = obj2();
+      used += r.len;
+      picked.push(`${r.name || '?'} ${(r.len / 1000).toFixed(2)} km (${(100 * bg).toFixed(2)}%/km)`);
+    }
+    best = objective();
+    console.log(`two-way upgrades: ${picked.length} runs, ${(used / 1000).toFixed(1)} km, worst-detour score ${((100 * base2) / start2).toFixed(1)}% of before, weighted route ratio now ${((100 * best) / start).toFixed(1)}% of the start${picked.length ? '\n  ' + picked.join('\n  ') : ''}`);
+  }
   return dir;
 }
 function setLinkDirs(runs, dir) {

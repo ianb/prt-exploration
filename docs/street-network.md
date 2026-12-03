@@ -457,3 +457,65 @@ taken at 3 m/s, and they were where most crawling and deadlocks happened.
   a crossing.
 - A crossing in the middle of a street block needs 100 m clear of the cross
   street's intersections (`interchangeClear`).
+
+## Two-way upgrades where a barrier is crossed only one way
+
+North Minneapolis to Bryn Mawr and Uptown showed a lattice failure. Every
+line crossing the Bassett Creek / I-394 / rail-yard band west of downtown
+ran north. Southbound riders went round through downtown: Golden Valley Rd &
+Penn to Bryn Mawr (2.1 km apart) took 20.9 min, against 3.0 min the other
+way.
+
+Flipping one run at a time can't fix this. Opening a southbound path without
+breaking the northbound one needs two runs changed together.
+
+The builder now has a step after the direction search that gives some runs a
+beam each way (`twinKm`, default 12 km of street):
+
+- Each round tries every run as two-way and keeps the one with the biggest
+  gain per km.
+- The score uses sources spread evenly over the city (one per grid cell)
+  and squares each route/straight-line ratio, so the worst detours count
+  most.
+- The activity-weighted score used for directions mostly samples downtown,
+  and picked short downtown blocks instead.
+
+Results:
+
+- 35 runs, 12 km, mostly in North Minneapolis, Chicago Ave, Bloomington Ave,
+  Dupont Ave and a few downtown blocks.
+- Golden Valley Rd & Penn to Bryn Mawr: 20.9 to 8.5 min.
+- Penn & Broadway to Uptown: 20.4 to 15.5 min.
+- Citywide route/straight ratio: 2.53 to 2.37.
+
+Evening peak, median door-to-door minutes:
+
+| network | 1–2 km | 2–3 km | 3–5 km | 5–8 km | 8–15 km | route ratio | ¼ mi coverage | stations | miles |
+|---|---|---|---|---|---|---|---|---|---|
+| park crossings + relief | 14.6 | 16.4 | 18.7 | 22.7 | 26.6 | 2.53 | 86.4% | 413 | 199.0 |
+| + two-way upgrades (default) | 14.7 | 16.1 | 18.5 | 21.8 | 26.3 | 2.37 | 84.8% | 410 | 206.7 |
+
+The region builds leave this step off for now (`--twinKm=0`). Each round
+tries every run, which is slow at regional size.
+
+## Express interchanges: final fixes
+
+Two more express-line fixes:
+
+- **Twin carriageways no longer share a cross street.** They are 10–40 m
+  apart, so their ramps overlapped on a few metres of street. Their
+  interchanges now alternate along the freeway: 400 m from any other
+  interchange.
+- **Freeways that meet now pass over each other.** TIGER joins their
+  carriageways at shared nodes, which had made 4 m freeway-to-freeway ramps.
+
+Regional express network (base spacing + express), evening peak, 12,000
+trips/hour, 60 minutes:
+
+| | collisions | deadlocks broken | waiting at end | oldest wait | completed | crawling samples |
+|---|---|---|---|---|---|---|
+| before | 8 | 124 | 571 | 29 min | 7,421 | 8,016 |
+| after | 0 | 0 | 109 | 16 min | 8,281 | 1,680 |
+
+Express mileage fell from 317 to 230 km of carriageway. Stretches that can
+no longer get two interchanges of their own drop out.
