@@ -278,3 +278,48 @@ distance. Bringing that down to about 1.3× (a street grid's usual ratio)
 would roughly halve ride times. The causes are the one-way network's large,
 irregular loops, few cross connections, and some lines dropped where no
 loop could be closed.
+
+## Two-way bridges and a merge-order fix
+
+A traffic jam in the viewer (Northeast, 4–5 PM, 5,000 trips/hour) led to two
+changes.
+
+**Every run that crosses water is two-way.** Bridges are wide enough for two
+beams, and there are only five river crossings in the network:
+- 8th Ave / Plymouth Ave;
+- Lowry Ave;
+- Central Ave / 3rd Ave;
+- Washington Ave;
+- 10th Ave.
+
+With one-way crossings, all of Northeast's traffic to downtown funnelled
+through the one southbound bridge near it, and queued back up Central Ave.
+- The direction step treats these runs as two-way.
+- Where a two-way piece meets a junction whose other lines all point the
+  wrong way, it gets a turnaround loop.
+- This adds 6.4 km of beam, and builds can turn it off with
+  `--twoWayBridges=0`.
+
+**Merge slots follow the physical order on each approach.** A vehicle that
+fell behind its merge booking booked again at the back of the list, behind
+vehicles queued behind it on the same lane. Those vehicles then waited for it
+while it waited for its late slot, and the whole line crept along at walking
+pace. Now, each step, the slot times on each approach are handed out in the
+order the vehicles will actually arrive.
+
+At 7,500 trips/hour with 6 vehicles per station, after an hour:
+
+| | Before | After |
+|---|---|---|
+| Vehicles stopped on the guideway | 1,152 | 36 |
+| Trips completed | 4,553 | 6,002 |
+| Busiest line | 800 vehicles/hour | 1,400 vehicles/hour |
+| Average speed while moving | 40 km/h | 46 km/h |
+
+Median door to door:
+
+| Trip length | 1–2 km | 2–3 km | 3–5 km | 5–8 km | 8–15 km |
+|---|---|---|---|---|---|
+| Minutes | 14.8 | 16.9 | 19.2 | 23.0 | 28.2 |
+
+There were no collisions.

@@ -66,6 +66,7 @@ const P = {
   turnPenalty: 250, // m added per change of street when closing loops, so lines run straight on
   rampX: 70, // m from junction centre to diverge / merge points
   rampRadius: 30,
+  twoWayBridges: 1, // runs that cross water get a beam each way (bridges are wide, and few)
   twinOffset: 3, // m each side of the street centreline
   stationHalfSpan: 85, // diverge-to-centre (m): 60 m to brake from 15 m/s, 60 m to accelerate back
   berthHalfLength: 25,
@@ -1399,6 +1400,7 @@ class Heap {
   }
 }
 
+const twoWay = (r) => P.twoWayBridges && r.bridge && !r.express;
 function majorityLine(chain) {
   const m = new Map();
   for (const [l] of chain) if (l.lineId) m.set(l.lineId, (m.get(l.lineId) || 0) + l.len);
@@ -1447,6 +1449,7 @@ function orient(runs, init) {
     runs.forEach((r, k) => {
       const [a, b] = dir[k] === 1 ? ends[k] : [ends[k][1], ends[k][0]];
       out[a].push(b);
+      if (twoWay(r)) out[b].push(a);
     });
     const index = new Array(jn.length).fill(-1);
     const low = new Array(jn.length).fill(0);
@@ -1546,6 +1549,7 @@ function orient(runs, init) {
     runs.forEach((r, k) => {
       const [a, b] = dir[k] === 1 ? ends[k] : [ends[k][1], ends[k][0]];
       out[a].push([b, r.len]);
+      if (twoWay(r)) out[b].push([a, r.len]);
     });
     // everything must get back to the first source
     {
@@ -1619,6 +1623,7 @@ function orient(runs, init) {
     let improved = false;
     for (let k = 0; k < runs.length; k++) {
       if (init && runs[k].fixedDir && dir[k] === init[k]) continue; // drive-on-the-right carriageway
+      if (twoWay(runs[k])) continue; // a beam each way already
       dir[k] = -dir[k];
       const o = objective();
       if (o < best) {
@@ -1779,7 +1784,19 @@ let beams;
     r.b.links.push(r);
   }
   console.log(`runs between junctions: ${selected.size}`);
-  beams = runs.map((r, k) => (dir[k] === 1 ? { link: r, from: r.a, to: r.b, pts: r.pts } : { link: r, from: r.b, to: r.a, pts: [...r.pts].reverse() }));
+  beams = runs.flatMap((r, k) => {
+    const fwd = { link: r, from: r.a, to: r.b, pts: r.pts };
+    const rev = { link: r, from: r.b, to: r.a, pts: [...r.pts].reverse() };
+    if (twoWay(r)) return [{ ...fwd, twin: true }, { ...rev, twin: true }];
+    return [dir[k] === 1 ? fwd : rev];
+  });
+  if (P.debugScc)
+    for (const r of runs.filter(twoWay))
+      for (const J of [r.a, r.b]) {
+        const others = runs.filter((o) => o !== r && (o.a === J || o.b === J));
+        console.log(`  ${r.name} end ${J.k}: others ${others.map((o) => `${o.name}${twoWay(o) ? '(2-way)' : dir[runs.indexOf(o)] === 1 === (o.a === J) ? '(out)' : '(in)'}`).join(', ')}`);
+      }
+  console.log(`two-way across water: ${runs.filter(twoWay).length} runs, ${(runs.filter(twoWay).reduce((a2, r) => a2 + r.len, 0) / 1000).toFixed(1)} km`);
   for (const r of runs) r.oneway = 'F';
 }
 
@@ -2006,9 +2023,13 @@ for (const [J, ins] of byNodeIn) {
   for (const bi of ins) {
     const D = [nodes[bi.d].x, nodes[bi.d].y];
     const uIn = dirAt(bi.pts, bi.cum, bi.len - bi.x1);
+    // a two-way piece can end where its only way on is back the way it came
+    const noOther = outs.every((bo) => bo.link === bi.link);
     for (const bo of outs) {
       const isU = bo.link === bi.link;
-      if (isU && !deadEnd) continue;
+      // ...or where its only way in is a U-turn off its twin
+      const noOtherIn = ins.every((x) => x.link === bo.link);
+      if (isU && !deadEnd && !noOther && !noOtherIn) continue;
       const M = [nodes[bo.m].x, nodes[bo.m].y];
       const uOut = dirAt(bo.pts, bo.cum, bo.x0);
       if (isU) {
@@ -2102,6 +2123,12 @@ function largestSCC() {
 }
 const keep = largestSCC();
 console.log(`graph: ${nodes.length} nodes, ${keep.size} in the largest strongly connected part; ${stations.length} stations placed`);
+if (P.debugScc) {
+  const lost = nodes.filter((n) => !keep.has(n.id));
+  const kinds = {};
+  for (const e of edges) if (!keep.has(e.from) || !keep.has(e.to)) kinds[`${e.kind}:${e.street ?? ''}`] = (kinds[`${e.kind}:${e.street ?? ''}`] || 0) + 1;
+  console.log('dropped nodes near', lost.slice(0, 5).map((n) => [Math.round(n.x), Math.round(n.y)]), kinds);
+}
 const nmap = new Map();
 const fNodes = [];
 for (const n of nodes)

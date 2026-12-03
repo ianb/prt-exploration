@@ -858,7 +858,40 @@ export class Sim {
         prevV = Math.max(vNode, 1);
       }
     }
+    this.resequence();
     void N;
+  }
+
+  // Vehicles on the same approach to a merge can't pass each other, so their
+  // slots must be in the order they physically arrive. A vehicle that fell
+  // behind and booked again goes to the back of the list, possibly behind
+  // vehicles that are behind it on the lane; those would then wait for it
+  // while it waits for its late slot. Hand the approach's slot times out in
+  // physical order instead.
+  resequence() {
+    for (const [n, list] of this.mergeSlots) {
+      if (list.length < 2) continue;
+      const groups = new Map();
+      for (const s of list) {
+        const d = s.v.ahead?.merges.find((m) => m[0] === n)?.[1];
+        if (d === undefined) continue;
+        if (!groups.has(s.inEdge)) groups.set(s.inEdge, []);
+        groups.get(s.inEdge).push([d, s]);
+      }
+      let changed = false;
+      for (const g of groups.values()) {
+        if (g.length < 2) continue;
+        const times = g.map(([, s]) => s.t).sort((a, b) => a - b);
+        g.sort((a, b) => a[0] - b[0]);
+        g.forEach(([, s], i) => {
+          if (s.t !== times[i]) {
+            s.t = times[i];
+            changed = true;
+          }
+        });
+      }
+      if (changed) list.sort((a, b) => a.t - b.t);
+    }
   }
 
   // ---- merge slots --------------------------------------------------------------
