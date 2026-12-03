@@ -60,6 +60,11 @@ To watch it, serve the repository root with any static server, for example
 `python3 -m http.server`, and open `/web/`. The map pans and zooms. The panel
 lets you change demand, headway, fleet size and berths.
 
+Other networks open with `?net=`: `?net=grid` for the original half-mile grid,
+`?net=region-e` (or `region`, `region-ws`, `region-ex`, `region-x`,
+`region-xs`) for the regional variants. Build those first with
+`scripts/build-region-variants.sh`.
+
 ## Layout
 
 - `src/geo.js`: projection and geometry helpers

@@ -1,6 +1,8 @@
 import { Sim } from '../src/sim.js';
 
-const netName = new URLSearchParams(location.search).get('net') === 'grid' ? 'network-grid' : 'network';
+// ?net=grid (the old half-mile grid), ?net=region-e (data/network-region-e.json), etc.
+const netParam = new URLSearchParams(location.search).get('net');
+const netName = !netParam ? 'network' : netParam === 'grid' ? 'network-grid' : netParam.startsWith('network') ? netParam : `network-${netParam}`;
 const net = await (await fetch(`../data/${netName}.json`)).json();
 const canvas = document.getElementById('c');
 const ctx = canvas.getContext('2d');
@@ -8,8 +10,9 @@ const $ = (id) => document.getElementById(id);
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
 // ---- view transform -------------------------------------------------------
-const xs = net.geo.city.map((p) => p[0]);
-const ys = net.geo.city.map((p) => p[1]);
+const outline = net.geo.city?.length ? [net.geo.city] : net.geo.areas || [];
+const xs = outline.flat().map((p) => p[0]);
+const ys = outline.flat().map((p) => p[1]);
 const bounds = { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
 let view = { cx: (bounds.x0 + bounds.x1) / 2, cy: (bounds.y0 + bounds.y1) / 2, scale: 0.05 };
 let W = 0;
@@ -75,6 +78,11 @@ let sim;
 let lodes = null;
 let tbi = null;
 if (netName === 'network-grid') $('demand').value = 'synthetic'; // demand tables are built for the street network
+// the commute tables are built for the Minneapolis network only
+if (netName.includes('region')) {
+  for (const o of [...$('demand').options]) if (o.value.startsWith('lodes')) o.remove();
+  document.querySelector('h1').textContent = document.title = 'Twin Cities PRT';
+}
 async function restart() {
   const opts = Object.fromEntries(knobs.map((k) => [k, Number($(k).value)]));
   const demand = $('demand').value;
@@ -85,12 +93,12 @@ async function restart() {
   }
   if (demand.startsWith('tbi')) {
     try {
-      tbi ??= await (await fetch('../data/demand-tbi.json')).json();
+      tbi ??= await (await fetch(`../data/demand-tbi${netName === 'network' ? '' : '-' + netName}.json`)).json();
       opts.demandData = tbi;
       opts.demandModel = true;
       if (demand === 'tbi-pm') Object.assign(opts, { hourFrom: 16, hourTo: 17 });
     } catch {
-      alert('data/demand-tbi.json is missing. It is built locally from the travel survey: see docs/data-sources.md. Using commute data instead.');
+      alert('The travel-survey demand file for this network is missing. It is built locally from the travel survey: see docs/data-sources.md. Using commute data instead.');
       $('demand').value = 'lodes-am';
       return restart();
     }
@@ -132,9 +140,11 @@ function drawBase() {
   ctx.fillStyle = css('--land');
   ctx.strokeStyle = css('--edge');
   ctx.lineWidth = 1;
-  poly(net.geo.city, true);
-  ctx.fill();
-  ctx.stroke();
+  for (const ring of outline) {
+    poly(ring, true);
+    ctx.fill();
+    ctx.stroke();
+  }
   if ($('showGaps').checked) {
     ctx.fillStyle = css('--gap');
     const r = 50 * view.scale;
