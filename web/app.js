@@ -92,16 +92,25 @@ async function restart() {
     opts.direction = demand.endsWith('pm') ? 'pm' : 'am';
   }
   if (demand.startsWith('tbi')) {
+    const file = `data/demand-tbi${netName === 'network' ? '' : '-' + netName}.json`;
+    const build = `node scripts/build-demand-tbi.mjs${netName === 'network' ? '' : ' --net=' + netName + (netName.includes('region') ? ' --region' : '')}`;
+    let problem = null;
     try {
-      tbi ??= await (await fetch(`../data/demand-tbi${netName === 'network' ? '' : '-' + netName}.json`)).json();
-      opts.demandData = tbi;
-      opts.demandModel = true;
-      if (demand === 'tbi-pm') Object.assign(opts, { hourFrom: 16, hourTo: 17 });
+      tbi ??= await (await fetch(`../${file}`)).json();
+      if (tbi.stations !== net.stations.length) problem = `${file} was built for a different version of this network (${tbi.stations} stations, the network has ${net.stations.length}).`;
     } catch {
-      alert('The travel-survey demand file for this network is missing. It is built locally from the travel survey: see docs/data-sources.md. Using commute data instead.');
-      $('demand').value = 'lodes-am';
+      problem = `${file} is missing.`;
+    }
+    if (problem) {
+      tbi = null;
+      const fallback = netName.includes('region') ? 'synthetic' : 'lodes-am';
+      alert(`${problem} It is built locally from the travel survey (unpacked into data/raw/tbi2023; see docs/data-sources.md) with:\n\n  ${build}\n\nUsing ${fallback === 'synthetic' ? 'placeholder' : 'census commute'} demand for now.`);
+      $('demand').value = fallback;
       return restart();
     }
+    opts.demandData = tbi;
+    opts.demandModel = true;
+    if (demand === 'tbi-pm') Object.assign(opts, { hourFrom: 16, hourTo: 17 });
   }
   sim = new Sim(net, opts);
 }

@@ -323,3 +323,81 @@ Median door to door:
 | Minutes | 14.8 | 16.9 | 19.2 | 23.0 | 28.2 |
 
 There were no collisions.
+
+## Diagnostics, station queueing and empty vehicles
+
+`scripts/diagnose.mjs` runs a simulation and reports what goes wrong. It
+takes the same options as `travel-times.mjs`. It reports:
+- **Crawling:** vehicles crawling with nothing within 30 m ahead, and why:
+  - a merge slot well after they could arrive;
+  - slowing for a tight curve ahead;
+  - other.
+- **Slot order:** merge slots out of physical order on an approach.
+- **Empties:** the empty-vehicle share of guideway time, busy pieces of
+  guideway that are mostly empties, and how long empty trips take compared
+  with the direct route. It also lists the stations whose empties arrive
+  slowest.
+- **Docking:** stations where a vehicle can't dock because idle vehicles fill
+  the bays.
+- **Launches:** how long vehicles wait to launch.
+- **Waits:** stations with the longest rider waits.
+
+For Minneapolis at 4–5 PM, 7,500 trips/hour, 6 vehicles per station:
+- **Merge order:** no slots out of order, now that the fix is in.
+- **Crawling:** mostly vehicles pacing down for very tight turn ramps, about
+  15 km/h. That's a geometry limit, not a fault.
+- **Empties:** 17–20% of vehicle time on the guideway. An empty trip takes
+  about 1.2× the free-flow time, so they aren't getting stuck.
+- **Launches:** median 3 s, 90th percentile 7 s.
+- **Waits:** one station dominates. Washington Ave at the University
+  (station 299) expects about 590 departures an hour at 4–5 PM, against few
+  arrivals. Its oldest rider waited 30 minutes while its bays sat empty.
+
+The cause at station 299 is empty supply:
+- A station only calls empties while vehicles docked or on their way are
+  fewer than its bays. That rule exists so that surplus vehicles don't circle.
+- With empties 5–8 minutes away, the cap holds this station to about 300
+  departures an hour.
+
+### Changes
+
+**Waiting places on the lead-in track** (`stationQueue`, default 4).
+- A vehicle that finds every bay taken waits on the station's lead-in track,
+  off the main line. Before, it went to another station, or around the loop if
+  it was coming to pick someone up.
+- When a vehicle is waiting and the bays hold idle vehicles, one of them is
+  sent away at once.
+- Otherwise the waiting vehicle takes the next bay that frees up.
+
+**Idle vehicles get out of the way to quiet places.**
+- The simulator keeps a smoothed measure of traffic on every piece of
+  guideway.
+- When a station sends away an idle vehicle it doesn't need, the vehicle goes
+  to a nearby station with room and few expected departures.
+- A station whose launches join a busy line (over `hotVph`, 1,200
+  vehicles/hour) counts as `hotPenaltyS` (120 s) further away.
+
+**Extra empties for busy stations** (`extraInbound`, default 0).
+- A station with riders queueing may have this many bayfuls of extra empties
+  on the way.
+- Extras only come from stations with more idle vehicles than they expect to
+  need.
+
+Results at 7,500 trips/hour (60 minutes):
+
+| Fleet | Settings | Completed | Still waiting | Oldest wait | Average wait | "Station full" |
+|---|---|---|---|---|---|---|
+| 6 per station | before | 6,004 | 378 | 31 min | 57 s | 2 |
+| 6 per station | waiting places | 6,020 | 378 | 30 min | 57 s | 0 |
+| 6 per station | + `extraInbound=3` | 5,595 | 539 | 24 min | 62 s | 0 |
+| 9 per station | waiting places | 6,066 | 329 | 28 min | 43 s | 0 |
+| 9 per station | + `extraInbound=3` | 6,265 | 92 | 8 min | 28 s | 0 |
+
+- The waiting places remove wave-offs and cost nothing.
+- The hotspot needs both spare vehicles and permission to call them. With a
+  tight fleet, pulling empties from far away to serve it starves everyone
+  else. So `extraInbound` stays off by default, and is worth turning on with
+  a fleet of about 9 per station.
+- A bigger fleet alone doesn't fix the hotspot.
+- The University area at the evening peak is the network's stadium every
+  weekday. It wants a larger station, or several, and more ways in.

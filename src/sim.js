@@ -58,6 +58,10 @@ export const DEFAULTS = {
   rebalanceMaxPerStation: 3, // empties sent to one station per rebalancing round
   // Event surge (e.g. a stadium letting out). null = none. See setupEvent().
   event: null,
+  extraInbound: 0, // a station with riders queueing may have this many bayfuls of extra vehicles on the way
+  stationQueue: 4, // vehicles that can wait on a station's lead-in track for a bay
+  hotVph: 1200, // vehicles/hour on a line that counts as busy
+  hotPenaltyS: 120, // a busy line counts as this many extra seconds away when choosing where to park an empty
   maxLaunchWait: 8, // s a ready vehicle waits for a gap before claiming one
   bumpMinDist: 80, // m: main-line vehicles at least this far from a merge can be asked to yield to a station launch
   demandData: null, // origin-destination table; null = synthetic placeholder demand
@@ -162,6 +166,10 @@ export class Sim {
       waveOffs: 0,
     }));
     if (this.p.berths) for (const s of this.stations) s.berths = this.p.berths;
+    // Waiting places on the lead-in track: a vehicle that finds every bay
+    // taken queues there (off the main line) instead of going elsewhere,
+    // until a bay frees or an idle vehicle leaves to make room.
+    for (const s of this.stations) s.queueCap = Math.max(0, Math.min(this.p.stationQueue, Math.floor(this.edges[s.entry].len / (this.p.vehicleLength + this.p.minGap + 0.5)) - 1));
     this.stationAtSd = new Map(); // diverge node -> station
     this.stationAtSm = new Map(); // merge node after the station -> station
     for (const s of this.stations) {
@@ -619,6 +627,7 @@ export class Sim {
   // sent from the nearest stations with more than they need, before the
   // riders show up.
   rebalance() {
+    this.updateHeat();
     const W = this.p.forecastS;
     const S = this.stations.length;
     const N = this.net.nodes.length;
@@ -645,7 +654,7 @@ export class Sim {
       const evSt = this.event && (this.event.share[d.id] || this.event.staging.has(d.id));
       let k = Math.min(evSt ? this.event.maxPerStation : this.p.rebalanceMaxPerStation, Math.ceil(-bal[d.id]));
       for (const sid of this.nearby[d.id]) {
-        if (k <= 0 || d.reserved + d.inbound >= d.berths) break;
+        if (k <= 0 || !this.roomFor(d)) break;
         if (this.stationTime(sid, d.id) > 1.5 * W) break;
         const src = this.stations[sid];
         if (bal[sid] < 1.5 || idle[sid] <= 0 || src.waiting.length) continue;
@@ -667,10 +676,37 @@ export class Sim {
     return moves;
   }
 
+  // Can this station take another vehicle on its way? Its bays, plus one
+  // for each rider queueing (up to another bayful): those board as soon as a
+  // vehicle docks, so the bay frees again within a minute. Counting only bays
+  // throttled busy origins whose empties come from far away.
+  roomFor(st) {
+    return st.reserved + st.inbound < st.berths + Math.min(st.waiting.length, this.p.extraInbound * st.berths);
+  }
+
+  // Traffic on each piece of guideway, vehicles/hour, smoothed over a few
+  // minutes. A station's heat is the traffic on the line its launches join.
+  updateHeat() {
+    const dtS = this.t - (this.heatT ?? 0);
+    if (dtS <= 0) return;
+    for (const e of this.edges) {
+      const c = e.count || 0;
+      const vph = ((c - (e.heatCount || 0)) / dtS) * 3600;
+      e.heatCount = c;
+      e.heat = e.heat === undefined ? vph : 0.7 * e.heat + 0.3 * vph;
+    }
+    this.heatT = this.t;
+  }
+
+  stationHeat(st) {
+    const n = this.edges[st.exit].to;
+    return Math.max(...this.outEdges[n].map((id) => this.edges[id].heat || 0));
+  }
+
   callEmpty(st) {
     // never send more vehicles than the station has free bays for: a surplus
     // can only circle, and enough circling jams the network
-    if (st.reserved + st.inbound >= st.berths) return false;
+    if (!this.roomFor(st)) return false;
     for (const sid of this.nearby[st.id]) {
       if (this.stationTime(sid, st.id) > this.p.maxEmptyS) break;
       const src = this.stations[sid];
@@ -678,6 +714,13 @@ export class Sim {
       if (!v) continue;
       // Leave at least one vehicle behind if that station has people waiting.
       if (src.waiting.length > 0) continue;
+      // Beyond its bays, a busy station only gets vehicles that their station
+      // won't need soon itself (otherwise it just moves the shortage).
+      if (st.reserved + st.inbound >= st.berths) {
+        let idle = 0;
+        for (const x of src.slots) if (x && x.state === 'idle') idle++;
+        if (idle - 1 < this.expectedDepartures(sid, this.t, this.t + this.p.forecastS / 2)) continue;
+      }
       this.dispatch(v, st.id, 'toPickup');
       st.inbound++;
       this.stats.emptyMoves++;
@@ -709,6 +752,11 @@ export class Sim {
       const st = this.stations[v.station];
       if (v.state === 'arriving') {
         const e = this.edges[v.edge];
+        // full of idle vehicles while someone wants to dock: send one away now
+        if (e.queue[0] === v && !st.slots.includes(null) && (st.relievedAt ?? -Infinity) < this.t - 5) {
+          st.relievedAt = this.t;
+          this.relieve(st);
+        }
         if (e.kind === 'berth' && v.v < 0.05 && e.queue[0] === v && e.len - v.pos < 2 && st.slots.includes(null)) {
           e.queue.shift();
           this.dock(v, st);
@@ -787,9 +835,10 @@ export class Sim {
         // Station diverge: commit to entering, or wave off if it's full.
         const st = this.stationAtSd.get(n);
         if (st && st.id === v.target && v.state !== 'arriving' && v.waveOff !== st.id && !v.committed) {
-          if (st.reserved < st.berths) {
+          if (st.reserved < st.berths + st.queueCap) {
             st.reserved++;
             v.committed = true;
+            if (st.reserved > st.berths) this.stats.queuedAtStation = (this.stats.queuedAtStation || 0) + 1;
           } else {
             st.waveOffs++;
             this.stats.waveOffs++;
@@ -797,7 +846,7 @@ export class Sim {
             // Full station. A loaded or repositioning vehicle goes to the
             // closest neighbour with room (its rider walks a little further);
             // a vehicle coming to pick someone up goes around and tries again.
-            const alt = v.state === 'toPickup' ? null : this.nearbyGeo[st.id].find((sid) => this.stations[sid].reserved < this.stations[sid].berths);
+            const alt = v.state === 'toPickup' ? null : this.nearbyGeo[st.id].find((sid) => this.stations[sid].reserved < this.stations[sid].berths + this.stations[sid].queueCap);
             if (alt !== undefined && alt !== null) {
               if (v.state === 'reposition') {
                 st.inbound--;
@@ -1012,18 +1061,31 @@ export class Sim {
   }
 
   // A station that has to wave off arrivals sends one idle vehicle away.
+  // Move an idle vehicle out of a station that needs the bay. Get out of the
+  // way: park at a nearby station with room that sits on a quiet line and
+  // expects few departures, rather than simply the nearest one with room.
   relieve(st) {
     const v = this.frontIdle(st);
-    if (!v) return;
+    if (!v) return false;
+    let best = -1;
+    let bestScore = Infinity;
     for (const sid of this.reach[st.id]) {
       const s2 = this.stations[sid];
-      if (s2.reserved < s2.berths - 2) {
-        this.dispatch(v, sid, 'reposition');
-        s2.inbound++;
-        this.stats.emptyMoves++;
-        return;
+      const tt = this.stationTime(st.id, sid);
+      if (best >= 0 && tt > bestScore) break; // reach is sorted by time; nothing further can win
+      if (s2.reserved + s2.inbound >= s2.berths - 2 || s2.waiting.length) continue;
+      const score = tt + this.p.hotPenaltyS * Math.min(2, this.stationHeat(s2) / this.p.hotVph);
+      if (score < bestScore) {
+        bestScore = score;
+        best = sid;
       }
     }
+    if (best < 0) return false;
+    this.dispatch(v, best, 'reposition');
+    this.stations[best].inbound++;
+    this.stats.emptyMoves++;
+    this.stats.relieved = (this.stats.relieved || 0) + 1;
+    return true;
   }
 
   isParked(v) {
