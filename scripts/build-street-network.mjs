@@ -63,7 +63,7 @@ const P = {
   express: 0, // 1 = add express lines along freeways (no stations, connected to the lattice at interchanges)
   vExpress: 25, // m/s express design speed (56 mph)
   expressSpacingKm: 2.5, // at most one interchange per this distance along an express line
-  interchangeMinSep: 400, // m between interchanges of different express lines
+  interchangeMinSep: 400, // m between interchanges of different express lines (twin carriageways included)
   interchangeClear: 100, // m from an interchange to the nearest intersection on the crossed street
   expressMinKm: 3, // freeway stretches shorter than this aren't used // extra one-way street length added where one-way routes are much longer than street routes
   turnPenalty: 250, // m added per change of street when closing loops, so lines run straight on
@@ -911,10 +911,11 @@ function addExpress() {
     // busiest crossings first, spaced along the line
     xs.sort((x, y) => y.act - x.act);
     const chosen = [];
-    // ...and apart from other express lines' interchanges (two freeways that
-    // meet would otherwise drop ramps onto the same few metres of street);
-    // a parallel twin carriageway may share the crossing
-    const clashes = (x) => takenX.some((c) => dist(c.pt, x.pt) < P.interchangeMinSep && Math.abs(c.dir[0] * x.dir[0] + c.dir[1] * x.dir[1]) < 0.9);
+    // ...and apart from other express lines' interchanges, the twin
+    // carriageway's included: twins are 10-40 m apart, so two interchanges on
+    // one cross street would put their ramps on the same few metres of it.
+    // Twins' interchanges alternate along the freeway instead.
+    const clashes = (x) => takenX.some((c) => dist(c.pt, x.pt) < P.interchangeMinSep);
     for (const x of xs) if (!clashes(x) && chosen.every((c) => Math.abs(c.along - x.along) >= P.expressSpacingKm * 1000)) chosen.push(x);
     if (P.debugExpress) console.log(`  ${chain[0].name}: ${(chain.reduce((a2, l) => a2 + l.len, 0) / 1000).toFixed(1)} km, ${xs.length} crossings, ${chosen.length} interchanges`);
     if (chosen.length < 2) continue; // an express line needs at least two ways on and off
@@ -970,6 +971,37 @@ function addExpress() {
       interchanges++;
     }
     km += chain.reduce((a, l) => a + l.len, 0) / 1000;
+  }
+  // Freeways that meet (TIGER joins their carriageways at shared nodes) pass
+  // over each other here without connecting: a freeway-to-freeway junction
+  // squeezed into a few metres would be taken at walking pace.
+  {
+    let sep = 0;
+    const byNode = new Map();
+    for (const l of selected) {
+      if (!l.express || l.dead) continue;
+      for (const n of [l.a, l.b]) {
+        if (!byNode.has(n)) byNode.set(n, new Map());
+        const m = byNode.get(n);
+        if (!m.has(l.chainId)) m.set(l.chainId, []);
+        m.get(l.chainId).push(l);
+      }
+    }
+    for (const [n, m] of byNode) {
+      if (m.size < 2) continue;
+      [...m].slice(1).forEach(([cid, ls]) => {
+        const n2 = { k: `${n.k}e${cid}`, p: n.p, segs: [], links: [] };
+        gnodes.set(n2.k, n2);
+        for (const l of ls) {
+          if (l.a === n) l.a = n2;
+          if (l.b === n) l.b = n2;
+          n.links = n.links.filter((y) => y !== l);
+          n2.links.push(l);
+        }
+        sep++;
+      });
+    }
+    console.log(`express lines separated where freeways meet: ${sep}`);
   }
   // Drive on the right: each carriageway runs so that its twin (the other
   // carriageway of the same freeway) is on its left. Carriageways without a
